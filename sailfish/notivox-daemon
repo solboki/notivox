@@ -105,6 +105,13 @@ DEFAULT_CONFIG = {
         # Rallumer le son du casque Bluetooth, coupé par la sonnerie, le
         # temps de l'annonce
         "bt_wakeup": True,
+        # Send Sailfish's ringtone to the headset woken for the announcement
+        # (it otherwise only plays on the loudspeaker), lowered while
+        # Notivox speaks.
+        "ringtone_in_headset": True,
+        # Restart the music and podcasts that were playing when the call
+        # came in, once it is over (Sailfish leaves them paused).
+        "resume_music": True,
     },
     "schedule": {
         "enabled": False,
@@ -1411,6 +1418,23 @@ class PiperPool:
                 self._kill(voice)
             raise RuntimeError("Piper n'a pas produit de son")
 
+    def warm(self, voice, speed):
+        """Starts the Piper process of a voice ahead of time, so that the
+        first announcement (a call, typically) does not wait for the model
+        to load."""
+        if not voice:
+            return
+        with self.lock:
+            ent = self.procs.get(voice)
+            if ent and ent[0].poll() is None and ent[2] == speed:
+                return
+            if ent:
+                self._kill(voice)
+            if len(self.procs) >= self.MAX:
+                return
+            self.procs[voice] = [self._spawn(voice, speed), time.time(),
+                                 speed]
+
     def _kill(self, voice):
         ent = self.procs.pop(voice, None)
         if ent:
@@ -1437,8 +1461,10 @@ class PiperPool:
 def espeak_synth(lang, text, out_path, speed):
     exe = os.path.join(PIPER_DIR, "espeak-ng")
     cmd = [exe, "--path=" + PIPER_DIR, "-v", lang,
-           "-s", str(int(165 * speed)), "-w", out_path, text]
-    subprocess.run(cmd, env=piper_env(), timeout=30,
+           "-s", str(int(165 * speed)), "-w", out_path, "--stdin"]
+    # The text goes through stdin: as an argument, a text starting with "-"
+    # would be read as an option (-f FILE reads a file aloud).
+    subprocess.run(cmd, env=piper_env(), timeout=30, input=text.encode(),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not os.path.exists(out_path) or os.path.getsize(out_path) < 100:
         raise RuntimeError("eSpeak NG n'a pas produit de son")
@@ -1585,6 +1611,7 @@ class Speaker(threading.Thread):
         self.current = None      # (priorité, Popen du lecteur)
         self.last_spoken = ""
         self.last_error = ""
+        self.render_locks = {}
 
     def say(self, text, lang=None, prio=5, props_key="notification_props",
             tag=None, force=False, voice=None, done=None):
@@ -1641,8 +1668,17 @@ class Speaker(threading.Thread):
             except queue.Empty:
                 # Plus rien à dire (et pas de résumé en préparation) : la
                 # musique mise en pause reprend.
-                if BUTTON and not SUMMARY_BUSY[0]:
-                    BUTTON.set_active(False)
+                # Not during a call, nor just after it: the music paused for a
+                # notification would restart under the ringtone, or before
+                # the headset is back in music mode.
+                with CALLS_LOCK:
+                    calling = bool(CALLS)
+                if BUTTON and not SUMMARY_BUSY[0] and not calling and \
+                        time.time() - LAST_CALL_END[0] > 3:
+                    try:
+                        BUTTON.set_active(False)
+                    except Exception as exc:
+                        log("reprise de la musique impossible :", exc)
                 continue
             prio, _seq, text, lang, props_key, tag, force, voice, done = item
             try:
@@ -1675,9 +1711,17 @@ class Speaker(threading.Thread):
             d = os.path.join(CACHE_DIR, "calls")
             os.makedirs(d, exist_ok=True)
             out = os.path.join(d, key + ".wav")
-            if os.path.exists(out):
-                return out, voice
-            tmp = out + ".tmp.wav"
+            # The call announcement is prepared as soon as the call comes in
+            # and requested again when it is due: the second request waits
+            # for the first instead of synthesising the same file again.
+            with self.lock:
+                klock = self.render_locks.setdefault(key, threading.Lock())
+            with klock:
+                if os.path.exists(out):
+                    return out, voice
+                return self._render(text, lang, voice, speed, volume,
+                                    out + ".%d.tmp.wav" % threading.get_ident(),
+                                    out)
         elif path:
             tmp = out = path
         else:
@@ -1686,6 +1730,9 @@ class Speaker(threading.Thread):
                 n = self.seq
             tmp = out = os.path.join(CACHE_DIR, "say-%d-%d.wav" % (
                 os.getpid(), n % 4))
+        return self._render(text, lang, voice, speed, volume, tmp, out)
+
+    def _render(self, text, lang, voice, speed, volume, tmp, out):
         try:
             os.unlink(tmp)
         except FileNotFoundError:
@@ -1730,6 +1777,7 @@ class Speaker(threading.Thread):
                 (time.time() - CALLS[tag]["since"]))
         if BUTTON and not is_call and CFG.get("headset_button", True):
             BUTTON.set_active(True)
+        ducked = duck_ringtone() if is_call else []
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
         self.current = (prio, p, tag)
@@ -1742,6 +1790,8 @@ class Speaker(threading.Thread):
             p.kill()
         finally:
             self.current = None
+            if ducked:
+                restore_ringtone(ducked)
         self.last_spoken = text[:120]
         if p.returncode == 0:
             self.last_error = ""
@@ -1787,6 +1837,11 @@ def in_quiet_hours(now=None):
 
 CALLS = {}        # chemin oFono -> état et informations de l'appel
 CALLS_LOCK = threading.Lock()
+CALL_TEXT_LOCK = threading.Lock()
+# Players that were playing when the first call came in, restarted when the
+# last call is over.
+CALL_PLAYERS = []
+RINGTONE_DUCK = 30
 
 
 def in_call():
@@ -2251,6 +2306,13 @@ def lookup_contact(number):
 
 def call_text(path):
     """Phrase d'annonce d'un appel, ou "" s'il ne faut rien dire."""
+    # Preparation and announcement ask at the same moment: the address
+    # book is read once.
+    with CALL_TEXT_LOCK:
+        return _call_text(path)
+
+
+def _call_text(path):
     with CALLS_LOCK:
         c = CALLS.get(path)
         if not c:
@@ -2333,7 +2395,136 @@ def announce_call(path):
     if reason:
         dbg("appel non annoncé (%s)" % reason)
         return
+    if cc.get("ringtone_in_headset", True):
+        kind, sink = audio_route()
+        if kind == "bluetooth" and sink:
+            ringtone_to(sink)
     SPEAKER.say(text, lang=lang, prio=1, props_key="call_props", tag=path)
+
+
+def ringtone_inputs():
+    """[(sink input number, sink number)] of the ringtone being played by
+    Sailfish's feedback daemon (ngfd)."""
+    if not shutil.which("pactl"):
+        return []
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+    except Exception:
+        return []
+    found = []
+    for block in re.split(r"\n(?=Sink Input #)", out):
+        m = re.match(r"Sink Input #(\d+)", block.strip())
+        sink = re.search(r"^\s*Sink: (\d+)", block, re.M)
+        vol = re.search(r"^\s*Volume:.*?(\d+)%", block, re.M)
+        if m and sink and 'application.name = "ngfd"' in block and \
+                'media.title = "Notivox"' not in block:
+            found.append((m.group(1), sink.group(1),
+                          int(vol.group(1)) if vol else 100))
+    return found
+
+
+def bluetooth_sink_numbers():
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sinks"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+    except Exception:
+        return set()
+    return {line.split("\t")[0] for line in out.splitlines()
+            if "\tbluez_sink." in line}
+
+
+def ringtone_to(sink):
+    """Moves the ringtone to the headset that was woken for the
+    announcement: during the ringing, Sailfish only plays it on the
+    loudspeaker."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    for num, _sink, _vol in ringtone_inputs():
+        r = subprocess.run(["pactl", "move-sink-input", num, sink],
+                           timeout=4, env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        dbg("sonnerie %s envoyée au casque (code %d)" % (num, r.returncode))
+
+
+def duck_ringtone():
+    """Lowers the ringtone while the call announcement plays, when it is in
+    the headset (on the loudspeaker it does not cover the voice). Returns
+    [(stream, previous volume)] for restore_ringtone()."""
+    if not CFG.get("calls", {}).get("ringtone_in_headset", True):
+        return []
+    bt = bluetooth_sink_numbers()
+    changed = []
+    for num, sink, vol in ringtone_inputs():
+        if sink in bt and _sink_input_volume(num, vol * RINGTONE_DUCK // 100):
+            changed.append((num, vol))
+    return changed
+
+
+def restore_ringtone(changed):
+    for num, vol in changed:
+        _sink_input_volume(num, vol)
+
+
+def _sink_input_volume(num, percent):
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        return subprocess.run(["pactl", "set-sink-input-volume", num,
+                               "%d%%" % percent], timeout=4, env=env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except Exception:
+        return False
+
+
+def remember_call_players():
+    """At the start of the first call: the players that are playing, before
+    Sailfish pauses them."""
+    if not CFG.get("calls", {}).get("resume_music", True) or not BUTTON:
+        return
+    try:
+        playing = [n for n, (_u, st) in BUTTON.player_states().items()
+                   if st == "Playing"]
+    except Exception as exc:
+        dbg("lecteurs illisibles :", exc)
+        return
+    with CALLS_LOCK:
+        CALL_PLAYERS[:] = playing
+    if playing:
+        dbg("lecteurs à relancer après l'appel :", playing)
+
+
+def resume_call_players():
+    """After the last call: restart the players that were playing, once the
+    headset is back in music mode."""
+    with CALLS_LOCK:
+        names, CALL_PLAYERS[:] = list(CALL_PLAYERS), []
+    if not names:
+        return
+    for _ in range(50):
+        time.sleep(0.1)
+        with CALLS_LOCK:
+            if CALLS:      # a new call came in meanwhile
+                return
+        cards = pactl_cards()
+        if not any(n.startswith("bluez_card") and a == "off"
+                   for n, a, _p in cards):
+            break
+    time.sleep(1.0)
+    with CALLS_LOCK:
+        if CALLS:
+            return
+    for name in names:
+        if player_status(name) == "Playing":
+            continue
+        if BUTTON:
+            BUTTON.ignore_until = time.time() + 1.5
+        dbus_send("session", name, MPRIS_PATH,
+                  "org.mpris.MediaPlayer2.Player.Play")
+        log("lecture reprise après l'appel :", name)
 
 
 def on_ofono_message(head, vals):
@@ -2342,6 +2533,11 @@ def on_ofono_message(head, vals):
     if member == "CallAdded" and len(vals) >= 2:
         cpath, props = vals[0], vals[1] if isinstance(vals[1], dict) else {}
         state = str(props.get("State", ""))
+        with CALLS_LOCK:
+            first = not CALLS
+        if first:
+            threading.Thread(target=remember_call_players,
+                             daemon=True).start()
         with CALLS_LOCK:
             CALLS[cpath] = {"state": state,
                             "number": str(props.get("LineIdentification", "")),
@@ -2355,7 +2551,11 @@ def on_ofono_message(head, vals):
         LAST_CALL_END[0] = time.time()
         with CALLS_LOCK:
             CALLS.pop(vals[0], None)
+            last = not CALLS
         SPEAKER.cancel(vals[0])
+        if last:
+            threading.Thread(target=resume_call_players,
+                             daemon=True).start()
         dbg("appel retiré", vals[0])
     elif member == "PropertyChanged" and len(vals) >= 2 and \
             head.get("interface") == "org.ofono.VoiceCall":
@@ -3252,6 +3452,14 @@ def main():
                 pass
 
     pool = PiperPool()
+
+    def warm():
+        try:
+            pool.warm(choose_voice(CFG.get("language", "fr")),
+                      float(CFG.get("speed", 1.0) or 1.0))
+        except Exception as exc:
+            dbg("préchargement de la voix impossible :", exc)
+    threading.Thread(target=warm, daemon=True).start()
     SPEAKER = Speaker(pool)
     SPEAKER.start()
     BUTTON = MprisButton(on_stop=stop_reading, on_next=lambda:
@@ -3323,6 +3531,10 @@ def main():
             # La voix de la langue principale reste chargée : une annonce
             # d'appel n'attend pas le chargement du modèle.
             pool.cleanup(keep=choose_voice(CFG.get("language", "fr")))
+            # ... and is started again if it stopped (new voice or speed,
+            # crash).
+            if not CALLS:
+                threading.Thread(target=warm, daemon=True).start()
             last_clean = now
 
 

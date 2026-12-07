@@ -7,7 +7,8 @@
 set -e
 cd "$(dirname "$0")"
 V=$(awk '/^Version:/ {print $2}' rpm/notivox.spec)
-R=${RELEASE:-$(awk '/^Release:/ {print $2}' rpm/notivox.spec)}
+# The spec's Release is a macro: 1 unless a test build sets RELEASE.
+R=${RELEASE:-1}
 PIPER_URL=https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_aarch64.tar.gz
 DEB=https://deb.debian.org/debian/pool/main/g/gcc-10
 # Debian 11 is being moved to archive.debian.org: fall back to it.
@@ -67,7 +68,8 @@ tar --transform "s,^\.,notivox-$V," \
 cp vendor/piper-aarch64.tar.gz rpmbuild/SOURCES/
 cp "rpmbuild/SOURCES/notivox-$V.tar.gz" dist/
 # --nodeps: the dependencies are those of Sailfish OS, not of this computer.
-rpmbuild --define "_topdir $TOP/rpmbuild" --define "release_override $R" \
+if [ -n "$RELEASE" ]; then set -- --define "release_override $RELEASE"; else set --; fi
+rpmbuild --define "_topdir $TOP/rpmbuild" "$@" \
     --target aarch64 --nodeps -bb rpm/notivox.spec
 cp rpmbuild/RPMS/aarch64/notivox-$V-$R.aarch64.rpm dist/
 rm -rf rpmbuild

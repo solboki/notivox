@@ -38,6 +38,23 @@ Page {
                 automaticCheck: false
                 onClicked: NV.setCfg(["calls", "bt_wakeup"], !checked)
             }
+            TextSwitch {
+                text: NV.t("Sonnerie dans le casque", "Ringtone in the headset")
+                description: NV.t("Une fois le casque rallumé, la sonnerie y est aussi envoyée, plus bas pendant l'annonce. Sinon, elle ne sonne que sur le haut-parleur.",
+                                   "Once the headset is woken, the ringtone is sent there too, lower during the announcement. Otherwise it only rings on the loudspeaker.")
+                enabled: NV.get(["calls", "bt_wakeup"], true)
+                checked: NV.get(["calls", "ringtone_in_headset"], true)
+                automaticCheck: false
+                onClicked: NV.setCfg(["calls", "ringtone_in_headset"], !checked)
+            }
+            TextSwitch {
+                text: NV.t("Reprendre la musique après l'appel", "Resume the music after the call")
+                description: NV.t("La musique ou le podcast qui jouait à l'arrivée de l'appel repart quand l'appel est fini.",
+                                   "The music or podcast playing when the call came in starts again once the call is over.")
+                checked: NV.get(["calls", "resume_music"], true)
+                automaticCheck: false
+                onClicked: NV.setCfg(["calls", "resume_music"], !checked)
+            }
 
             TextSwitch {
                 text: NV.t("Haut-parleur si le casque est muet", "Speaker if the headset is silent")

@@ -8,6 +8,12 @@ URL:        https://github.com/solboki/notivox
 Source0:    %{name}-%{version}.tar.gz
 Source1:    piper-aarch64.tar.gz
 Requires:   python3-base
+# sqlite3 module: caller names, Events view summary, calendar
+Requires:   python3-sqlite
+# pactl, paplay; dbus-monitor, dbus-send; gdbus (uninstall)
+Requires:   pulseaudio
+Requires:   dbus
+Requires:   glib2
 Requires:   pyotherside-qml-plugin-python3-qt5
 Requires:   sailfishsilica-qt5
 Requires:   jolla-settings
@@ -83,8 +89,11 @@ cp -a piper-bin/piper/. %{buildroot}%{_datadir}/notivox/piper/
 %post
 # A "keep the voices and settings" choice only applies to the removal it was
 # made for: forget it once Notivox is installed again.
+u=$(getent passwd 100000 | cut -d: -f1)
 h=$(getent passwd 100000 | cut -d: -f6)
-[ -n "$h" ] && rm -f "$h/.config/notivox/keep-on-uninstall" || :
+if [ -n "$u" ] && [ -n "$h" ]; then
+    su "$u" -c "rm -f '$h/.config/notivox/keep-on-uninstall'" >/dev/null 2>&1 || :
+fi
 # Place l'entrée des Paramètres juste après « Sons et retours ».
 %{_libexecdir}/notivox/notivox-place-entry >/dev/null 2>&1 || :
 # Démarre (ou redémarre) le service pour l'utilisateur du téléphone.
