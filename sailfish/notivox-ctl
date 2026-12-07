@@ -57,6 +57,13 @@ def save_state(st):
 
 
 def signal_(member, *args):
+    # The token (written by the service) lets these commands speak even
+    # outside the usual rules, as a user typing them expects.
+    try:
+        with open(os.path.join(CONF_DIR, "control-token")) as f:
+            args += ("string:auth:" + f.read().strip(),)
+    except OSError:
+        pass
     subprocess.run(["dbus-send", "--session", "--type=signal",
                     "/org/notivox", "org.notivox.Control." + member]
                    + list(args), check=False)

@@ -223,6 +223,13 @@ def resume():
 
 
 def _signal(member, *args):
+    # Token written by the service: the settings page may speak outside the
+    # usual rules (voice tests, summary button).
+    try:
+        with open(os.path.join(CONF_DIR, "control-token")) as f:
+            args += ("string:auth:" + f.read().strip(),)
+    except OSError:
+        pass
     subprocess.run(["dbus-send", "--session", "--type=signal",
                     "/org/notivox", "org.notivox.Control." + member]
                    + list(args), check=False)

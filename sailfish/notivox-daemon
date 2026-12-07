@@ -392,54 +392,71 @@ def parse_message(msg):
 
 
 def monitor(bus, matches, handler, name):
-    """Lance dbus-monitor et transmet chaque message à handler, en boucle
-    (avec redémarrage si dbus-monitor s'arrête)."""
-    cmd = ["dbus-monitor", "--" + bus] + matches
+    """Receives the messages matching the rules and passes each one to
+    handler(head, values), forever (reconnecting if the bus goes away).
+
+    Messages are read in binary form on a connection of our own. The text
+    printed by dbus-monitor, used before, could not be parsed safely: it
+    prints strings as they are, line breaks included, so a notification
+    text could forge a whole D-Bus message (a Control command, say)."""
     while True:
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, bufsize=0)
-        except OSError as exc:
-            log("impossible de lancer dbus-monitor (%s) : %s" % (name, exc))
-            time.sleep(30)
-            continue
-        dbg("écoute", name, "lancée")
-        buf = []
-
-        def flush():
-            for m in split_messages(buf):
+            conn = MiniBus(bus_address(bus))
+            _monitor_setup(conn, matches)
+            dbg("écoute", name, "lancée")
+            while True:
+                msg = conn.receive()
+                if msg is None:
+                    break
+                if msg["type"] not in (1, 4):
+                    continue
+                head = {"kind": "method call" if msg["type"] == 1
+                        else "signal",
+                        "path": msg.get(1, ""), "interface": msg.get(2, ""),
+                        "member": msg.get(3, ""),
+                        "destination": msg.get(6, ""),
+                        "sender": msg.get(7, "")}
                 try:
-                    handler(*parse_message(m))
+                    handler(head, msg["args"])
                 except Exception as exc:
                     log("erreur de traitement (%s) : %r" % (name, exc))
-            buf.clear()
-
-        # Lecture directe du descripteur : un readline() tamponné cacherait
-        # à select() des lignes déjà reçues.
-        fd = proc.stdout.fileno()
-        pending = b""
-        eof = False
-        while not eof:
-            ready, _, _ = select.select([fd], [], [], 0.4)
-            if ready:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    eof = True
-                    chunk = b"\n"
-                pending += chunk
-                *lines, pending = pending.split(b"\n")
-                for raw in lines:
-                    line = raw.decode("utf-8", "replace") + "\n"
-                    if HEADER_RE.match(line) and buf:
-                        flush()
-                    buf.append(line)
-            elif buf:
-                # Rien de nouveau depuis 0,4 s : le message est complet.
-                flush()
-        flush()
-        proc.wait()
-        log("dbus-monitor (%s) s'est arrêté, relance dans 5 s" % name)
+        except Exception as exc:
+            log("écoute %s interrompue : %s" % (name, exc))
+        try:
+            conn.sock.close()
+        except Exception:
+            pass
+        log("écoute %s relancée dans 5 s" % name)
         time.sleep(5)
+
+
+def _monitor_setup(conn, matches):
+    """Monitor mode when the bus allows it (the session bus does), else
+    ordinary match rules: signals reach every listener, and method calls
+    (Notify) need eavesdropping."""
+    def wait_reply(serial):
+        while True:
+            m = conn.receive()
+            if m is None:
+                raise ConnectionError("bus fermé")
+            if m["type"] in (2, 3) and m.get(5) == serial:
+                return m
+    wait_reply(conn.hello)
+    s = conn.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                  "org.freedesktop.DBus.Monitoring", "BecomeMonitor", "asu",
+                  [matches, 0], wait=True)
+    if wait_reply(s)["type"] == 2:
+        return
+    for rule in matches:
+        if "type='signal'" not in rule:
+            rule += ",eavesdrop='true'"
+        s = conn.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                      "org.freedesktop.DBus", "AddMatch", "s", [rule],
+                      wait=True)
+        r = wait_reply(s)
+        if r["type"] != 2:
+            raise ConnectionError("règle refusée : %s (%s)" % (
+                rule, r.get(4, "")))
 
 
 def dbus_send(bus, dest, path, method, *args, timeout=3):
@@ -605,6 +622,8 @@ def _read(data, pos, t):
         n = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         elem = t[1:]
+        if elem == "y":           # byte array (notification images)
+            return bytes(data[pos:pos + n]), pos + n
         pos += -pos % _ALIGN[elem[0]]
         end, out = pos + n, []
         while pos < end:
@@ -620,13 +639,23 @@ def _read(data, pos, t):
     raise ValueError("type D-Bus non pris en charge : %s" % t)
 
 
+def bus_address(bus="session"):
+    if bus == "system":
+        return os.environ.get("DBUS_SYSTEM_BUS_ADDRESS") or \
+            "unix:path=/run/dbus/system_bus_socket"
+    return os.environ.get("DBUS_SESSION_BUS_ADDRESS") or \
+        "unix:path=/run/user/%d/dbus/user_bus_socket" % os.getuid()
+
+
+MAX_MESSAGE = 1 << 27     # the D-Bus specification's limit (128 MiB)
+
+
 class MiniBus:
     """Connexion minimale au bus de session : envoi et réception de
     messages, sans bibliothèque."""
 
     def __init__(self, address=None):
-        address = address or os.environ.get("DBUS_SESSION_BUS_ADDRESS") or \
-            "unix:path=/run/user/%d/dbus/user_bus_socket" % os.getuid()
+        address = address or bus_address("session")
         path = abstract = None
         for part in address.split(";")[0].split(":", 1)[1].split(","):
             k, _, v = part.partition("=")
@@ -703,8 +732,17 @@ class MiniBus:
         numéro, args), ou None si la connexion est fermée."""
         while True:
             if len(self.buf) >= 16:
-                blen, serial, flen = struct.unpack_from("<III", self.buf, 4)
+                # Lengths are read in the message's own byte order, so that
+                # a big-endian message (skipped below) does not throw the
+                # stream out of step.
+                order = {b"l": "<", b"B": ">"}.get(self.buf[0:1])
+                if order is None:
+                    raise ConnectionError("message D-Bus invalide")
+                blen, serial, flen = struct.unpack_from(order + "III",
+                                                        self.buf, 4)
                 hlen = 16 + flen + (-(16 + flen) % 8)
+                if hlen + blen > MAX_MESSAGE:
+                    raise ConnectionError("message D-Bus trop long")
                 if len(self.buf) >= hlen + blen:
                     data = self.buf[:hlen + blen]
                     self.buf = self.buf[hlen + blen:]
@@ -2120,9 +2158,43 @@ def on_session_message(head, vals):
                 force="speaker" if speaker_ok else False)
 
 
+TOKEN_FILE = os.path.join(CONF_DIR, "control-token")
+
+
+def control_token():
+    """Secret shared with notivox-ctl and the settings page, in a file only
+    the user can read (sandboxed apps cannot). Created on first use."""
+    try:
+        with open(TOKEN_FILE, encoding="ascii") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except FileNotFoundError:
+        pass
+    import secrets
+    tok = secrets.token_hex(16)
+    os.makedirs(CONF_DIR, exist_ok=True)
+    try:
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return control_token()
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(tok + "\n")
+    return tok
+
+
 def on_control(member, vals):
+    """Control signals can be sent by any program of the session. Only those
+    carrying the token (notivox-ctl, the settings page) may override the
+    rules (headphones, pause, quiet hours); the others are obeyed within
+    them."""
     global STATE
-    dbg("commande reçue :", member, vals)
+    trusted = False
+    if vals and isinstance(vals[-1], str) and vals[-1].startswith("auth:"):
+        import hmac
+        trusted = hmac.compare_digest(vals[-1][5:], control_token())
+        vals = vals[:-1]
+    dbg("commande reçue :", member, vals, "(fiable)" if trusted else "")
     st = read_json(STATE_FILE, DEFAULT_STATE)
     if member == "Enable":
         st["enabled"], st["pause_until"] = True, 0
@@ -2132,7 +2204,10 @@ def on_control(member, vals):
         st["enabled"] = not st.get("enabled", True)
         st["pause_until"] = 0
     elif member == "Pause":
-        minutes = int(vals[0]) if vals else 30
+        try:
+            minutes = max(1, min(int(vals[0]), 7 * 24 * 60)) if vals else 30
+        except (TypeError, ValueError):
+            return
         st["pause_until"] = int(time.time() + 60 * minutes)
     elif member == "Resume":
         st["pause_until"] = 0
@@ -2143,17 +2218,18 @@ def on_control(member, vals):
             if not lang:
                 lang = detect_language(text, candidate_langs(),
                                        CFG.get("language", "fr"))
-            SPEAKER.say(text, lang=lang, prio=1, force=True)
+            SPEAKER.say(text, lang=lang, prio=1, force=trusted)
         return
     elif member == "Summary":
         # « force » (bouton des réglages) : lu quoi qu'il arrive ;
         # « speaker » (notivox-ctl events-speakers) : sur le haut-parleur
         # s'il n'y a pas d'écouteurs.
         arg = str(vals[0]) if vals else ""
+        force = (True if arg == "force" else
+                 "speaker" if arg == "speaker" else False) if trusted \
+            else False
         threading.Thread(target=speak_summary, daemon=True, kwargs={
-            "manual": True,
-            "force": True if arg == "force" else
-            ("speaker" if arg == "speaker" else False)}).start()
+            "manual": True, "force": force}).start()
         return
     elif member == "Stop":
         stop_reading()
@@ -2162,12 +2238,12 @@ def on_control(member, vals):
         if vals and vals[0]:
             key = str(vals[0])
             lang = voice_lang(key)
-            SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=True,
-                        voice=key)
+            SPEAKER.say(phrase("test", lang), lang=lang, prio=1,
+                        force=trusted, voice=key)
         return
     elif member == "Test":
         lang = str(vals[0]) if vals and vals[0] else CFG.get("language", "fr")
-        SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=True)
+        SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=trusted)
         return
     else:
         return
@@ -3212,6 +3288,10 @@ def _queue_summary(parts, d, clear, beep, force, run):
         except Exception as exc:
             log("phrase du résumé non préparée :", exc)
             continue
+        # A press on the headset button may have come during the synthesis.
+        if SUMMARY_RUN[0] != run:
+            dbg("résumé abandonné")
+            return
         done = None
         if clear and pids:
             done = (lambda x=tuple(pids): close_notifications(x))
@@ -3431,6 +3511,10 @@ def main():
     log("démarrage, version", VERSION)
     for d in (CONF_DIR, VOICE_DIR, CACHE_DIR):
         os.makedirs(d, exist_ok=True)
+    try:
+        control_token()
+    except OSError as exc:
+        log("jeton de commande non créé :", exc)
     cfg_w = Watched(CONFIG_FILE, DEFAULT_CONFIG)
     st_w = Watched(STATE_FILE, DEFAULT_STATE)
     CFG = cfg_w.load()

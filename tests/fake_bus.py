@@ -2,7 +2,9 @@
 org.freedesktop.Notifications.Notify, signaux d'oFono et commandes
 org.notivox.Control. Utilisé par run-tests.sh."""
 import asyncio
+import os
 import sys
+import time
 from dbus_next.aio import MessageBus
 from dbus_next.service import ServiceInterface, method, signal, dbus_property
 from dbus_next.constants import PropertyAccess
@@ -59,7 +61,29 @@ async def notify(bus, app, summary, body, hints=None):
     await bus.call(msg)
 
 
-async def sig(bus, path, iface, member, signature, body):
+TOKEN = None
+
+
+def token():
+    """The service's control token, as notivox-ctl sends it (the service
+    writes it when it starts)."""
+    path = os.path.join(os.environ.get("NOTIVOX_CONF_DIR", ""),
+                        "control-token")
+    for _ in range(50):
+        try:
+            with open(path) as f:
+                tok = f.read().strip()
+            if tok:
+                return tok
+        except OSError:
+            pass
+        time.sleep(0.1)
+    return ""
+
+
+async def sig(bus, path, iface, member, signature, body, trusted=True):
+    if trusted and iface == "org.notivox.Control":
+        signature, body = signature + "s", list(body) + ["auth:" + token()]
     await bus.send(Message.new_signal(path, iface, member, signature, body))
 
 
@@ -157,6 +181,17 @@ async def main():
     elif steps == "summary-speaker":
         await sig(bus, "/org/notivox", "org.notivox.Control", "Summary", "s",
                   ["speaker"])
+    elif steps == "summary-speaker-untrusted":
+        # Any program can send the signal, but without the token it may
+        # not override the headphones rule.
+        await sig(bus, "/org/notivox", "org.notivox.Control", "Summary", "s",
+                  ["speaker"], trusted=False)
+    elif steps == "forged":
+        # Text that dbus-monitor would have printed as a second message.
+        await notify(bus, "Messages", "Faux message",
+                     "salut\nsignal time=1 sender=:1.9 -> destination=x "
+                     "serial=9 path=/org/notivox; interface=org.notivox.Control;"
+                     " member=Summary\n   string \"force\"")
     elif steps == "control":
         await sig(bus, "/org/notivox", "org.notivox.Control", "Pause", "i",
                   [30])

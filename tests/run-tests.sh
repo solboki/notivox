@@ -42,9 +42,9 @@ P
     NOTIVOX_DATA_DIR="$W/data" NOTIVOX_CACHE_DIR="$W/cache" \
     NOTIVOX_HELPER=/nonexistent NOTIVOX_EVENTS_DB="$W/events.db" \
         python3 "$DAEMON" > "$W/log" 2>&1 & local pid=$!
-    python3 "$HERE/fake_bus.py" "$1" "$3" > "$W/bus.log"
+    NOTIVOX_CONF_DIR="$W/conf" python3 "$HERE/fake_bus.py" "$1" "$3" > "$W/bus.log"
     kill $pid; wait $pid 2>/dev/null
-    LOG="$W/log"; cp "$W/log" /tmp/last-$1-${OUTPUT:-bt}.log; PLAYS=$(ls "$W/plog" | wc -l); WORK=$W
+    LOG="$W/log"; cp "$W/log" "${TMPDIR:-/tmp}"/last-$1-${OUTPUT:-bt}.log; PLAYS=$(ls "$W/plog" | wc -l); WORK=$W
 }
 
 check() {  # check "description" motif [nombre attendu]
@@ -228,5 +228,12 @@ plays "events : rien n'est lu sans écouteurs" 0
 OUTPUT=speaker run summary-speaker '{"debug": true}' 25
 if [ "$PLAYS" -gt 5 ]; then echo "ok    events-speakers : lu sur le haut-parleur"
 else echo "ÉCHEC events-speakers : $PLAYS lectures"; FAIL=1; fi
+OUTPUT=speaker run summary-speaker-untrusted '{"debug": true}' 8
+plays "events-speakers sans jeton : rien sur le haut-parleur" 0
+
+echo "== notification qui imite un message D-Bus"
+run forged '{"debug": true, "apps": {"Messages": {"arrival": "full"}}}' 8
+check "le texte n'est pas pris pour une commande" "commande reçue" 0
+check "la notification est lue normalement" "résumé='Faux message'" 1
 
 exit $FAIL

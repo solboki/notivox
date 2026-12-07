@@ -58,7 +58,7 @@ notivox-ctl log             # show the log
 notivox-ctl contact NUMBER  # look a number up in the address book
 ```
 
-In Situations, add a "run command" action with one of these lines. If you prefer D-Bus, the same orders exist as signals on the session bus, path `/org/notivox`, interface `org.notivox.Control`: `Enable`, `Disable`, `Toggle`, `Resume`, `Pause` (int32, minutes), `Say` (string), `Summary` (with the string `speaker` to allow the loudspeaker) and `Stop`.
+In Situations, add a "run command" action with one of these lines. If you prefer D-Bus, the same orders exist as signals on the session bus, path `/org/notivox`, interface `org.notivox.Control`: `Enable`, `Disable`, `Toggle`, `Resume`, `Pause` (int32, minutes), `Say` (string), `Summary` (with the string `speaker` to allow the loudspeaker) and `Stop`. Signals can be sent by any program, so `Say` and `Summary` sent this way obey the usual rules (headphones, pause, quiet hours); `notivox-ctl` adds a token, kept in `~/.config/notivox/control-token`, that lets its commands override them.
 
 ```
 dbus-send --session --type=signal /org/notivox org.notivox.Control.Pause int32:30

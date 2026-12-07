@@ -10,6 +10,9 @@
 - **Ringtone in the headset.** While it rings, Sailfish only plays the ringtone on the loudspeaker. Once Notivox has woken the Bluetooth headset for the announcement, it sends the ringtone there too, lowered while the announcement speaks. In the silent and vibrate profiles, you hear beeps in the headset instead of the ringtone. Can be turned off in the Incoming calls page.
 - **Music resumes after a call.** The players that were playing when the call came in are restarted once it is over and the headset is back in music mode. Can be turned off.
 - Fixed: music paused for a notification could restart under the ringtone, between two call announcements.
+- **Security: a message could control Notivox.** Notifications were read from the text printed by `dbus-monitor`, which shows line breaks as they are: an SMS or a chat message with a well-crafted text could pass for a command (read the whole Events view aloud on the loudspeaker, say anything, switch Notivox off). Messages are now read in binary form, as D-Bus sends them.
+- **Security: commands from other programs stay within the rules.** `Say`, `Summary`, `Test` and `TestVoice` signals may override the rules (headphones, pause, quiet hours) only when they carry the token that `notivox-ctl` and the settings page read in `~/.config/notivox`, out of reach of sandboxed apps. Without it, for example from `dbus-send` in Situations, they are obeyed within the rules.
+- Fixed: a press on the headset button during the summary could let one more sentence through.
 - Fixed: a text starting with "-" was read by the eSpeak NG voice as an option (for example, reading a file aloud).
 - The package now requires `python3-sqlite` (caller names, summary and calendar failed silently without it), `pulseaudio`, `dbus` and `glib2`.
 
