@@ -2,7 +2,7 @@
 
 # Notivox
 
-Notivox reads aloud, in your headphones, the notifications of the Sailfish OS apps you choose, and tells you who is calling while the phone rings. Speech is produced on the phone itself by the [Piper](https://github.com/rhasspy/piper) neural text-to-speech engine. Nothing is sent over the network.
+Notivox reads aloud the notifications of the Sailfish OS apps you choose, and tells you who is calling while the phone rings: in your headphones, or on the loudspeaker for the apps, calls and summaries you allow. Speech is produced on the phone itself by the [Piper](https://github.com/rhasspy/piper) neural text-to-speech engine. Nothing is sent over the network.
 
 This project was vibe-coded with Claude Opus 5.5.
 
@@ -12,9 +12,9 @@ The service listens to every notification posted on the phone, native or from An
 
 For an incoming call, Notivox says the contact's name, or the number if it is not in your contacts, a few times while the phone rings. The announcements stop as soon as you answer or decline.
 
-With a Bluetooth headset, Sailfish switches the headset's audio profile to "off" while the phone rings, and only opens the call profile once you answer: nothing, not even the ringtone, reaches the headset during the ringing. Notivox switches the headset back to its music profile (A2DP) for the announcement. When you answer, the system moves the headset to the call profile by itself. The ringtone itself still plays on the loudspeaker. If the headset cannot be woken, Notivox stays silent, unless you allow it to use the loudspeaker in the Incoming calls page.
+With a Bluetooth headset, Sailfish switches the headset's audio profile to "off" while the phone rings, and only opens the call profile once you answer: nothing, not even the ringtone, reaches the headset during the ringing. Notivox switches the headset back to its music profile (A2DP) for the announcement. When you answer, the system moves the headset to the call profile by itself. Notivox also moves the ringtone into the headset, lowered while it speaks (setting in the Incoming calls page). If the headset cannot be woken, Notivox stays silent, unless you allow it to use the loudspeaker in the Incoming calls page.
 
-By default nothing is ever spoken on the phone's loudspeaker. Notivox only talks when Bluetooth or wired headphones are in use.
+By default nothing is ever spoken on the phone's loudspeaker: Notivox talks when Bluetooth or wired headphones are in use. The loudspeaker can be allowed app by app, for calls, and for the summary.
 
 Each message is read by a voice in its own language when one is installed: a message in English is read by an English voice, a message in French by a French voice. Voices are downloaded from the settings page, from the public Piper voice repository, in more than fifty languages. For a language without a Piper voice, the much more robotic but very wide eSpeak NG voice can step in.
 
