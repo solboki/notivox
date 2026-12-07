@@ -154,6 +154,22 @@ Page {
                 text: page.journal
             }
 
+            SectionHeader { text: NV.t("Désinstaller", "Uninstall") }
+            Button {
+                anchors.horizontalCenter: parent.horizontalCenter
+                text: NV.t("Désinstaller Notivox", "Uninstall Notivox")
+                onClicked: pageStack.push(Qt.resolvedUrl("UninstallDialog.qml"))
+            }
+            Label {
+                x: Theme.horizontalPageMargin
+                width: parent.width - 2 * x
+                wrapMode: Text.Wrap
+                font.pixelSize: Theme.fontSizeExtraSmall
+                color: Theme.secondaryHighlightColor
+                text: NV.t("Notivox n'a pas d'icône dans la grille des applications : c'est d'ici, ou depuis Harpoon, qu'il se désinstalle.",
+                           "Notivox has no icon in the app grid: uninstall it from here, or from Harpoon.")
+            }
+
             SectionHeader { text: NV.t("À propos", "About") }
             Label {
                 x: Theme.horizontalPageMargin

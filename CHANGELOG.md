@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.0 (unreleased)
+
+- **Uninstall from the settings page**: Advanced options › Uninstall Notivox. The system removes the package, as for an app of the app grid. A switch keeps the voices and settings for a later reinstallation.
+- Uninstalling, from anywhere (settings page, Harpoon, `pkcon remove`), erases Notivox's files in your folder: the copies of the address book, the Events view and the calendar, and, unless you chose to keep them, the voices and settings.
+- Notivox appears in [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon) with its name and icon (hidden launcher, not shown in the app grid; from Harpoon it opens the settings page). QR code in the README.
+- The RPM is built by GitHub Actions; a version tag publishes the Release.
+
 ## 2.0.0 (2026-11-07)
 
 First published version since 1.1.1. It gathers the development versions 1.2.0 to 1.7.1, detailed below.

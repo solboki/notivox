@@ -321,6 +321,31 @@ def service_enabled():
     return not os.path.exists(DISABLED_MARK)
 
 
+KEEP_MARK = os.path.join(CONF_DIR, "keep-on-uninstall")
+
+
+def uninstall(keep):
+    """Asks Sailfish's installation handler to remove the notivox package,
+    as the app grid does. The package's removal script then erases the
+    user's Notivox files, except the voices and settings when keep is true
+    (marker file read by that script)."""
+    if keep:
+        os.makedirs(CONF_DIR, exist_ok=True)
+        open(KEEP_MARK, "w").close()
+    else:
+        try:
+            os.unlink(KEEP_MARK)
+        except FileNotFoundError:
+            pass
+    r = subprocess.run(["gdbus", "call", "--session",
+                        "--dest", "org.sailfishos.installationhandler",
+                        "--object-path", "/org/sailfishos/installationhandler",
+                        "--method", "org.sailfishos.installationhandler.removePackages",
+                        "['notivox']"],
+                       timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return r.returncode == 0
+
+
 def journal(lines=60):
     """Dernières lignes du journal de Notivox (le journal du système
     n'est pas lisible par l'utilisateur sur Sailfish)."""

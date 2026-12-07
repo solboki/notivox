@@ -24,10 +24,14 @@ Reading can be controlled in four ways: the main switch, a timed pause (15 minut
 
 ## Installing
 
-Download `notivox-2.0.0-1.aarch64.rpm` from the [Releases](https://github.com/solboki/notivox/releases) page, copy it to the phone, then in a terminal:
+[![Add to Harpoon](add-to-harpoon.png)](https://github.com/JuhaniLehtimaeki/Harpoon)
+
+With [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon), scan this code (or add `https://github.com/solboki/notivox`) to install the package and follow its updates. Notivox is also listed in the Harpoon Store.
+
+Or download `notivox-2.1.0-1.aarch64.rpm` from the [Releases](https://github.com/solboki/notivox/releases) page, copy it to the phone, then in a terminal:
 
 ```
-devel-su pkcon install-local notivox-2.0.0-1.aarch64.rpm
+devel-su pkcon install-local notivox-2.1.0-1.aarch64.rpm
 ```
 
 The package is for 64-bit ARM phones (aarch64) and weighs about 21 MB, most of it being the Piper engine.
@@ -76,11 +80,13 @@ Notivox 2.0.0 was tested in French on a Jolla Phone 2026 (Sailfish OS 5) with Bo
 
 ## Uninstalling
 
+Notivox has no icon in the app grid. Uninstall it from **Settings › Voice notifications › Advanced options › Uninstall Notivox**, from Harpoon, or in a terminal:
+
 ```
 devel-su pkcon remove notivox
 ```
 
-Then delete `~/.config/notivox`, `~/.local/share/notivox` (the downloaded voices) and `~/.cache/notivox`.
+Uninstalling erases what Notivox left in your folder: `~/.cache/notivox` (with its copies of the address book, the Events view and the calendar), `~/.local/share/notivox` (the downloaded voices) and `~/.config/notivox` (the settings). The settings page offers to keep the voices and settings, for a later reinstallation.
 
 ## Building from source
 
@@ -93,7 +99,9 @@ sudo apt install rpm gcc-aarch64-linux-gnu curl qttools5-dev-tools
 
 The script downloads the Piper release for aarch64 and a newer libstdc++ from Debian 11 (Piper needs version 3.4.26, newer than the one shipped with Sailfish OS), compiles the privileged helper, compiles the translations, then produces the RPM and a source archive in `dist/`.
 
-To release a new version, change the number in three places: `V=` in `make-dist.sh`, `Version:` in `rpm/notivox.spec` and `VERSION` in `sailfish/notivox-daemon`. Add an entry to `CHANGELOG.md` and to the `%changelog` of the spec file.
+GitHub Actions runs the same script on every push (`.github/workflows/build-rpm.yml`): the RPM of a test build, numbered `0.ci<run>`, is in the run's artifacts.
+
+To release a new version, change the number in two places: `Version:` in `rpm/notivox.spec` and `VERSION` in `sailfish/notivox-daemon` (the build stops if they differ). Add an entry to `CHANGELOG.md` and to the `%changelog` of the spec file, then push a `vX.Y.Z` tag: GitHub Actions builds the RPM and publishes the Release, with the `CHANGELOG.md` entry as its notes.
 
 ## Tests
 
@@ -116,7 +124,7 @@ PIPER_DIR=/path/to/piper_x86_64 VOICE=/path/to/fr_FR-siwis-medium.onnx ./tests/r
 | `translations/` | Translations of the page title in the Settings list. |
 | `data/` | The list of Piper voices offered for download. |
 | `icons/` | The project icon, and the icon of the Settings entry. |
-| `rpm/` | The Sailfish package description. |
+| `rpm/` | The Sailfish package description, and the hidden launcher that gives the package its name and icon in Harpoon. |
 | `tests/` | Tests of the service on a simulated D-Bus bus. |
 
 ## License

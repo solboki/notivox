@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Notivox
+Name[fr]=Notivox
+Comment=Reads notifications and incoming calls aloud
+Comment[fr]=Lit à voix haute les notifications et les appels entrants
+Icon=notivox
+# Not shown in the app grid: Notivox lives in Settings. This entry gives the
+# package a name and an icon for stores such as Harpoon, and opens the
+# settings page when started from there.
+Exec=dbus-send --session --type=method_call --dest=com.jolla.settings /com/jolla/settings/ui com.jolla.settings.ui.showPage string:system_settings/look_and_feel/notivox
+NoDisplay=true
