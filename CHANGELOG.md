@@ -18,6 +18,7 @@
 - Fixed: two readers could write the same copy at once (a call during the summary); a failed address book read was not retried for a minute.
 - Fixed: two summaries started together overwrote each other's sentences.
 - **More robust.** An unexpected error can no longer silence Notivox for good (the reading thread could stop while the service looked alive), and a malformed setting no longer stops the service. Stopping or updating Notivox while it speaks gives the sound back to the apps it muted and restarts the players it paused. A stream muted while another failed is no longer forgotten.
+- Fixed: the `pactl subscribe` that watches the headphones outlived a service that was killed. Each one holds a PulseAudio connection; past 64, PulseAudio refuses every new client, and nothing could be read aloud any more. It now ends with the service.
 - The weather town search no longer freezes the settings page, and "Searching…" no longer stays on screen.
 - GitHub Actions: only the release job, run for a version tag, may write to the repository.
 - Fixed: a text starting with "-" was read by the eSpeak NG voice as an option (for example, reading a file aloud).
