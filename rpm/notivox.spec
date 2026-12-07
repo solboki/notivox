@@ -94,6 +94,10 @@ h=$(getent passwd 100000 | cut -d: -f6)
 if [ -n "$u" ] && [ -n "$h" ]; then
     su "$u" -c "rm -f '$h/.config/notivox/keep-on-uninstall'" >/dev/null 2>&1 || :
 fi
+# The Settings app stays in memory (-prestart) and keeps the page's Python
+# module and shared QML it has loaded: close it, so that the next opening
+# uses this version of the page.
+pkill -u 100000 -f '^/usr/bin/jolla-settings' >/dev/null 2>&1 || :
 # Place l'entrée des Paramètres juste après « Sons et retours ».
 %{_libexecdir}/notivox/notivox-place-entry >/dev/null 2>&1 || :
 # Démarre (ou redémarre) le service pour l'utilisateur du téléphone.
