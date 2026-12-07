@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.1.0 (unreleased)
+## 2.1.0 (2026-12-07)
 
 - **Uninstall from the settings page**: Advanced options › Uninstall Notivox. The system removes the package, as for an app of the app grid. A switch keeps the voices and settings for a later reinstallation.
 - Uninstalling, from anywhere (settings page, Harpoon, `pkcon remove`), erases Notivox's files in your folder: the copies of the address book, the Events view and the calendar, and, unless you chose to keep them, the voices and settings.

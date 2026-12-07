@@ -1,3 +1,5 @@
+<img src="icons/notivox-128.png" alt="" width="96" align="right">
+
 # Notivox
 
 Notivox reads aloud, in your headphones, the notifications of the Sailfish OS apps you choose, and tells you who is calling while the phone rings. Speech is produced on the phone itself by the [Piper](https://github.com/rhasspy/piper) neural text-to-speech engine. Nothing is sent over the network.
@@ -26,7 +28,7 @@ Reading can be controlled in four ways: the main switch, a timed pause (15 minut
 
 [![Add to Harpoon](add-to-harpoon.png)](https://github.com/JuhaniLehtimaeki/Harpoon)
 
-With [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon), scan this code (or add `https://github.com/solboki/notivox`) to install the package and follow its updates. Notivox is also listed in the Harpoon Store.
+With [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon), scan this code (or add `https://github.com/solboki/notivox`) to install the package and follow its updates.
 
 Or download `notivox-2.1.0-1.aarch64.rpm` from the [Releases](https://github.com/solboki/notivox/releases) page, copy it to the phone, then in a terminal:
 
