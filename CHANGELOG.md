@@ -7,7 +7,7 @@
 - New icon. Notivox appears in [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon) with its name and icon (hidden launcher, not shown in the app grid; from Harpoon it opens the settings page). QR code in the README.
 - The RPM is built by GitHub Actions; a version tag publishes the Release.
 - **Faster call announcements.** The main voice is loaded when the service starts, so the first announcement no longer waits one to two seconds for the model. The announcement prepared when the call arrives is reused instead of being synthesised a second time in parallel (the two syntheses wrote the same file, one failed and Piper was restarted); the address book is read once per call.
-- **Ringtone in the headset.** While it rings, Sailfish only plays the ringtone on the loudspeaker. Once Notivox has woken the Bluetooth headset for the announcement, it sends the ringtone there too, lowered while the announcement speaks. Can be turned off in the Incoming calls page.
+- **Ringtone in the headset.** While it rings, Sailfish only plays the ringtone on the loudspeaker. Once Notivox has woken the Bluetooth headset for the announcement, it sends the ringtone there too, lowered while the announcement speaks. In the silent and vibrate profiles, you hear beeps in the headset instead of the ringtone. Can be turned off in the Incoming calls page.
 - **Music resumes after a call.** The players that were playing when the call came in are restarted once it is over and the headset is back in music mode. Can be turned off.
 - Fixed: music paused for a notification could restart under the ringtone, between two call announcements.
 - Fixed: a text starting with "-" was read by the eSpeak NG voice as an option (for example, reading a file aloud).
