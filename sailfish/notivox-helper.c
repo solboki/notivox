@@ -7,13 +7,20 @@
  * Sans argument, c'est le carnet d'adresses.
  *
  * Ces bases sont réservées au groupe « privileged ». Ce programme est
- * installé avec ce groupe (setgid). Il n'accepte que ces deux mots : il
+ * installé avec ce groupe (setgid). Il n'accepte que ces trois mots : il
  * ouvre uniquement la base de l'utilisateur qui le lance, abandonne
  * aussitôt le droit « privileged », puis écrit la copie, lisible par cet
- * utilisateur seul.
+ * utilisateur seul. Le service efface la copie dès qu'il l'a lue.
+ *
+ * The path is opened one directory at a time, never following a link.
+ * ~/.local/share/system belongs to the user, who could put a directory or
+ * a link of their own in place of "privileged": that directory must
+ * therefore belong to the privileged group and not to the user. Below it,
+ * the user cannot reach anything (the directory is closed to others).
  *
  * Licence : GPL-3.0-or-later.
  */
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -26,19 +33,19 @@
 
 struct base {
     const char *word;     /* argument accepté */
-    const char *dir;      /* dossier de la base, sous le dossier personnel */
+    const char *dir;      /* dossier de la base, sous ~/.local/share/system/privileged */
     const char *names[2]; /* la base et son journal (mode WAL) */
     const char *copies[2]; /* noms des copies dans ~/.cache/notivox */
 };
 
 static const struct base bases[] = {
-    { "contacts", "/.local/share/system/privileged/Contacts/qtcontacts-sqlite/",
+    { "contacts", "Contacts/qtcontacts-sqlite",
       { "contacts.db", "contacts.db-wal" },
       { "contacts.db", "contacts.db-wal" } },
-    { "notifications", "/.local/share/system/privileged/Notifications/",
+    { "notifications", "Notifications",
       { "notifications.db", "notifications.db-wal" },
       { "notifications.db", "notifications.db-wal" } },
-    { "calendar", "/.local/share/system/privileged/Calendar/mkcal/",
+    { "calendar", "Calendar/mkcal",
       { "db", "db-wal" },
       { "calendar.db", "calendar.db-wal" } },
 };
@@ -76,6 +83,78 @@ static int home_of(uid_t uid, char *out, size_t len)
     return -1;
 }
 
+/* Opens a directory under dirfd, without following a link. */
+static int open_dir(int dirfd, const char *name)
+{
+    return openat(dirfd, name,
+                  O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+/* Opens dir (a path relative to the user's home, components separated by
+ * '/') one component at a time. Returns a directory fd or -1. */
+static int open_path(int dirfd, const char *dir)
+{
+    char part[256];
+    int fd = dup(dirfd);
+
+    while (fd >= 0 && *dir) {
+        size_t n = strcspn(dir, "/");
+        int next;
+
+        if (n == 0 || n >= sizeof part) {
+            close(fd);
+            return -1;
+        }
+        memcpy(part, dir, n);
+        part[n] = 0;
+        dir += n + (dir[n] == '/');
+        next = open_dir(fd, part);
+        close(fd);
+        fd = next;
+    }
+    return fd;
+}
+
+/* The base directory: ~/.local/share/system/privileged, which must be a
+ * real directory of the privileged group, not the user's, and not
+ * writable by others. */
+static int open_privileged(const char *home)
+{
+    struct stat st;
+    int top = open(home, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int fd;
+
+    if (top < 0)
+        return -1;
+    fd = open_path(top, ".local/share/system/privileged");
+    close(top);
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+            st.st_uid == getuid() || st.st_gid != getegid() ||
+            (st.st_mode & S_IWOTH)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Opens a database file: a regular file only (no FIFO, no device). */
+static int open_base(int dirfd, const char *name)
+{
+    struct stat st;
+    int fd = openat(dirfd, name,
+                    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+
+    if (fd < 0)
+        return -1;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 int main(int argc, char **argv)
 {
     char home[1024];
@@ -97,14 +176,28 @@ int main(int argc, char **argv)
     if (home_of(getuid(), home, sizeof home) != 0)
         return 1;
 
-    for (i = 0; i < 2; i++) {
-        snprintf(path, sizeof path, "%s%s%s", home, b->dir, names[i]);
-        in[i] = open(path, O_RDONLY | O_NOFOLLOW);
+    in[0] = in[1] = -1;
+    {
+        int priv = open_privileged(home);
+        int dir = priv >= 0 ? open_path(priv, b->dir) : -1;
+
+        for (i = 0; i < 2 && dir >= 0; i++)
+            in[i] = open_base(dir, names[i]);
+        if (dir >= 0)
+            close(dir);
+        if (priv >= 0)
+            close(priv);
     }
 
-    /* Plus besoin du droit « privileged » : on le rend. */
-    if (setgid(getgid()) != 0)
-        return 1;
+    /* Plus besoin du droit « privileged » : on le rend, y compris le
+     * groupe sauvegardé (setgid() seul le garderait). */
+    {
+        gid_t g = getgid();
+
+        if (setresgid(g, g, g) != 0 || getegid() != g)
+            return 1;
+    }
+    umask(077);
 
     snprintf(path, sizeof path, "%s/.cache", home);
     mkdir(path, 0700);

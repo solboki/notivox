@@ -15,6 +15,7 @@ de synthèse vocale Piper est livré dans /usr/share/notivox/piper.
 Vibe-coded with Claude Opus 5.5. Licence : GPL-3.0-or-later.
 """
 
+import contextlib
 import json
 import os
 import queue
@@ -2326,6 +2327,50 @@ def read_contact_rows(db):
     return out
 
 
+HELPER_LOCK = threading.Lock()
+
+
+def drop_copy(path):
+    """Erases a copy made by the helper, with SQLite's side files."""
+    for suffix in ("", "-wal", "-shm", "-journal", ".tmp", "-wal.tmp"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            dbg("copie non effacée :", path + suffix, exc)
+
+
+@contextlib.contextmanager
+def privileged_copy(word, name):
+    """Has the helper copy a protected database (contacts, notifications,
+    calendar) into ~/.cache/notivox, yields the copy's path (or None), and
+    erases it afterwards: the copies never outlive their reading. One
+    helper run at a time, so that two readers never write the same copy."""
+    path = os.path.join(CACHE_DIR, name)
+    with HELPER_LOCK:
+        try:
+            if os.path.exists(HELPER):
+                try:
+                    subprocess.run([HELPER, word], timeout=5,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                except Exception as exc:
+                    dbg("copie (%s) impossible : %s" % (word, exc))
+            yield path if os.path.exists(path) else None
+        finally:
+            drop_copy(path)
+
+
+def _read_contacts(uri):
+    import sqlite3
+    db = sqlite3.connect(uri, uri=True, timeout=1)
+    try:
+        return read_contact_rows(db)
+    finally:
+        db.close()
+
+
 def contact_rows():
     """Lit les couples (nom, numéro) du carnet d'adresses de Sailfish.
 
@@ -2337,36 +2382,28 @@ def contact_rows():
     if _contacts["rows"] is not None and now - _contacts["time"] < 60:
         return _contacts["rows"]
     rows = None
-    for attempt in ("direct", "assistant"):
-        path = CONTACTS_DB
-        if attempt == "assistant":
-            if not os.path.exists(HELPER):
-                break
+    try:
+        rows = _read_contacts("file:%s?mode=ro" % CONTACTS_DB)
+        dbg("carnet lu (direct) : %d numéros" % len(rows))
+    except Exception as exc:
+        dbg("carnet illisible (direct) : %s" % exc)
+        _contacts["error"] = "direct : %s" % exc
+    if rows is None and os.path.exists(HELPER):
+        with privileged_copy("contacts", "contacts.db") as path:
             try:
-                subprocess.run([HELPER, "contacts"], timeout=5,
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-            except Exception:
-                break
-            path = os.path.join(CACHE_DIR, "contacts.db")
-        try:
-            import sqlite3
-            # La copie privée s'ouvre normalement : en lecture seule, SQLite
-            # refuse une base en mode WAL dont le fichier -shm manque.
-            uri = ("file:%s?mode=ro" % path) if attempt == "direct" \
-                else ("file:%s" % path)
-            db = sqlite3.connect(uri, uri=True,
-                                 timeout=1)
-            try:
-                rows = read_contact_rows(db)
-            finally:
-                db.close()
-            dbg("carnet lu (%s) : %d numéros" % (attempt, len(rows)))
-            break
-        except Exception as exc:
-            dbg("carnet illisible (%s) : %s" % (attempt, exc))
-            _contacts["error"] = "%s : %s" % (attempt, exc)
-    _contacts["rows"], _contacts["time"] = rows or [], now
+                if not path:
+                    raise RuntimeError("pas de copie")
+                # La copie privée s'ouvre normalement : en lecture seule,
+                # SQLite refuse une base en mode WAL dont le -shm manque.
+                rows = _read_contacts("file:%s" % path)
+                dbg("carnet lu (assistant) : %d numéros" % len(rows))
+            except Exception as exc:
+                dbg("carnet illisible (assistant) : %s" % exc)
+                _contacts["error"] = "assistant : %s" % exc
+    # A failure (a copy taken while the address book was being written,
+    # for example) is retried after 5 s, not 60.
+    _contacts["rows"] = rows or []
+    _contacts["time"] = now if rows is not None else now - 55
     return _contacts["rows"]
 
 
@@ -2691,23 +2728,23 @@ def notification_type(app, category):
     return "other"
 
 
-def events_db_path():
-    """Copie fraîche de la base des notifications, ou None."""
+@contextlib.contextmanager
+def events_db():
+    """Path of the notifications database (a fresh private copy, erased
+    after use), or None."""
     if EVENTS_DB:
-        return EVENTS_DB
-    if not os.path.exists(HELPER):
-        return None
-    try:
-        subprocess.run([HELPER, "notifications"], timeout=5,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as exc:
-        dbg("copie des notifications impossible :", exc)
-        return None
-    path = os.path.join(CACHE_DIR, "notifications.db")
-    return path if os.path.exists(path) else None
+        yield EVENTS_DB
+        return
+    with privileged_copy("notifications", "notifications.db") as path:
+        yield path
 
 
 def read_events():
+    with events_db() as path:
+        return _read_events(path)
+
+
+def _read_events(path):
     """Notifications présentes dans la Vue Événements, de la plus ancienne
     à la plus récente : liste de dict (id, app, summary, body, category,
     removable, type).
@@ -2715,7 +2752,6 @@ def read_events():
     Sailfish (lipstick) garde ces notifications dans une base SQLite. Il
     l'écrit avec quelques secondes de retard : une notification arrivée
     juste avant le résumé peut manquer."""
-    path = events_db_path()
     if not path:
         raise RuntimeError("base des notifications introuvable")
     import sqlite3
@@ -2842,24 +2878,20 @@ def weather_phrase(lang):
 # Agenda : rendez-vous restants de la journée
 # ---------------------------------------------------------------------------
 
-def calendar_db_path():
+@contextlib.contextmanager
+def calendar_db():
     """Base de l'agenda de Sailfish (mkcal), lue directement si possible,
-    sinon par une copie de l'assistant (elle est réservée au groupe
-    « privileged »)."""
+    sinon par une copie de l'assistant, effacée après usage (elle est
+    réservée au groupe « privileged »)."""
     if CALENDAR_DB:
-        return CALENDAR_DB
+        yield CALENDAR_DB
+        return
     plain = os.path.join(HOME, ".local/share/system/Calendar/mkcal/db")
     if os.access(plain, os.R_OK):
-        return plain
-    if os.path.exists(HELPER):
-        try:
-            subprocess.run([HELPER, "calendar"], timeout=5,
-                           stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        except Exception as exc:
-            dbg("copie de l'agenda impossible :", exc)
-    path = os.path.join(CACHE_DIR, "calendar.db")
-    return path if os.path.exists(path) else None
+        yield plain
+        return
+    with privileged_copy("calendar", "calendar.db") as path:
+        yield path
 
 
 def _local_dt(secs, secs_local, tz):
@@ -2958,16 +2990,10 @@ def occurs_on(rule, start, day):
     return True
 
 
-def today_agenda(now=None):
-    """Rendez-vous restants aujourd'hui : liste de (début ou None pour une
-    journée entière, titre), dans l'ordre."""
-    import datetime
+def _read_calendar(path):
+    """Calendars hidden, recurrence rules, extra and excluded dates, and
+    events, read from the mkcal database."""
     import sqlite3
-    path = calendar_db_path()
-    if not path:
-        raise RuntimeError("agenda introuvable")
-    now_dt = datetime.datetime.fromtimestamp(now or time.time())
-    today = now_dt.date()
     db = sqlite3.connect("file:%s" % path, uri=True, timeout=2)
     try:
         hidden = set()
@@ -3004,6 +3030,20 @@ def today_agenda(now=None):
             "AND (DateDeleted IS NULL OR DateDeleted = 0)").fetchall()
     finally:
         db.close()
+    return hidden, rules, extra, excluded, comps
+
+
+def today_agenda(now=None):
+    """Rendez-vous restants aujourd'hui : liste de (début ou None pour une
+    journée entière, titre), dans l'ordre."""
+    import datetime
+    import sqlite3
+    now_dt = datetime.datetime.fromtimestamp(now or time.time())
+    today = now_dt.date()
+    with calendar_db() as path:
+        if not path:
+            raise RuntimeError("agenda introuvable")
+        hidden, rules, extra, excluded, comps = _read_calendar(path)
     # Occurrences modifiées : elles remplacent celle de l'événement parent.
     moved = set()
     for c in comps:
@@ -3256,14 +3296,19 @@ def speak_summary(manual=False, force=False):
     sc = CFG.get("summary", {})
     clear = sc.get("clear_after", False)
     beep = sc.get("beep", True)
-    d = os.path.join(CACHE_DIR, "summary")
-    os.makedirs(d, exist_ok=True)
     log("résumé : %d notifications, %d éléments" % (len(events),
                                                      len(parts)))
     SPEAKER.cancel("summary")
     SUMMARY_RUN[0] += 1
     run = SUMMARY_RUN[0]
-    SUMMARY_BUSY[0] = True
+    # One folder per summary: a summary started while another is being
+    # prepared does not overwrite its sentences. Erased by clean_cache()
+    # once Notivox has nothing more to say (the sentences hold the text of
+    # private messages).
+    d = os.path.join(CACHE_DIR, "summary", str(run))
+    with CACHE_LOCK:
+        SUMMARY_BUSY[0] = True
+        os.makedirs(d, exist_ok=True)
     try:
         _queue_summary(parts, d, clear, beep, force, run)
     finally:
@@ -3436,6 +3481,64 @@ def migrate(cfg):
     return changed
 
 
+CACHE_LOCK = threading.Lock()
+CALLS_CACHE_MAX = 100
+CALLS_CACHE_DAYS = 30
+
+
+def clean_cache(startup=False):
+    """Erases the summary sentences once nothing is being read, and keeps
+    the call announcements cache small (they hold callers' names)."""
+    with CACHE_LOCK:
+        idle = startup or (not SUMMARY_BUSY[0] and SPEAKER is not None and
+                           SPEAKER.q.empty() and SPEAKER.current is None)
+        if idle:
+            shutil.rmtree(os.path.join(CACHE_DIR, "summary"),
+                          ignore_errors=True)
+    d = os.path.join(CACHE_DIR, "calls")
+    try:
+        files = [os.path.join(d, f) for f in os.listdir(d)]
+    except OSError:
+        return
+    files.sort(key=lambda f: os.path.getmtime(f) if os.path.exists(f)
+               else 0, reverse=True)
+    limit = time.time() - CALLS_CACHE_DAYS * 86400
+    for n, f in enumerate(files):
+        try:
+            if n >= CALLS_CACHE_MAX or os.path.getmtime(f) < limit or \
+                    ".tmp" in f:
+                if not startup and ".tmp" in f and \
+                        os.path.getmtime(f) > time.time() - 60:
+                    continue      # being written
+                os.unlink(f)
+        except OSError:
+            pass
+
+
+def make_private():
+    """Notivox's files hold private things (copies of the address book,
+    message texts, callers' names, the log): only the user may read them.
+    Older versions created them readable by others."""
+    os.umask(0o077)
+    for d in (CONF_DIR, VOICE_DIR, CACHE_DIR):
+        os.makedirs(d, exist_ok=True)
+    for top in (CONF_DIR, CACHE_DIR):
+        for root, dirs, files in os.walk(top):
+            for name in dirs:
+                _chmod(os.path.join(root, name), 0o700)
+            for name in files:
+                _chmod(os.path.join(root, name), 0o600)
+        _chmod(top, 0o700)
+
+
+def _chmod(path, mode):
+    try:
+        if not os.path.islink(path):
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def main():
     global CFG, STATE, SPEAKER, SEEN, BUTTON
     if "--version" in sys.argv:
@@ -3453,10 +3556,13 @@ def main():
         if not name:
             try:
                 import sqlite3
-                db = sqlite3.connect(os.path.join(CACHE_DIR, "contacts.db"))
-                for t, cols in contacts_schema(db).items():
-                    print("  %s : %s" % (t, ", ".join(cols)))
-                db.close()
+                with privileged_copy("contacts", "contacts.db") as path:
+                    if not path:
+                        raise RuntimeError("pas de copie du carnet")
+                    db = sqlite3.connect(path)
+                    for t, cols in contacts_schema(db).items():
+                        print("  %s : %s" % (t, ", ".join(cols)))
+                    db.close()
             except Exception as exc:
                 print("structure illisible :", exc)
         return
@@ -3468,10 +3574,11 @@ def main():
             print("lecture impossible :", exc)
             try:
                 import sqlite3
-                db = sqlite3.connect(os.path.join(CACHE_DIR,
-                                                  "notifications.db"))
-                for t in ("notifications", "hints"):
-                    print("  %s : %s" % (t, ", ".join(_columns(db, t))))
+                with events_db() as path:
+                    db = sqlite3.connect(path)
+                    for t in ("notifications", "hints"):
+                        print("  %s : %s" % (t, ", ".join(_columns(db, t))))
+                    db.close()
             except Exception:
                 pass
             return
@@ -3508,9 +3615,9 @@ def main():
             "--force" not in sys.argv:
         log("service désactivé dans les réglages : arrêt")
         return
+    make_private()
     log("démarrage, version", VERSION)
-    for d in (CONF_DIR, VOICE_DIR, CACHE_DIR):
-        os.makedirs(d, exist_ok=True)
+    clean_cache(startup=True)
     try:
         control_token()
     except OSError as exc:
@@ -3619,6 +3726,7 @@ def main():
             # crash).
             if not CALLS:
                 threading.Thread(target=warm, daemon=True).start()
+            clean_cache()
             last_clean = now
 
 

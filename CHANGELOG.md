@@ -13,6 +13,10 @@
 - **Security: a message could control Notivox.** Notifications were read from the text printed by `dbus-monitor`, which shows line breaks as they are: an SMS or a chat message with a well-crafted text could pass for a command (read the whole Events view aloud on the loudspeaker, say anything, switch Notivox off). Messages are now read in binary form, as D-Bus sends them.
 - **Security: commands from other programs stay within the rules.** `Say`, `Summary`, `Test` and `TestVoice` signals may override the rules (headphones, pause, quiet hours) only when they carry the token that `notivox-ctl` and the settings page read in `~/.config/notivox`, out of reach of sandboxed apps. Without it, for example from `dbus-send` in Situations, they are obeyed within the rules.
 - Fixed: a press on the headset button during the summary could let one more sentence through.
+- **Privacy: no lasting copies.** The copies of the address book, the Events view and the calendar made by the privileged helper are erased as soon as they have been read (they stayed in `~/.cache/notivox`). Notivox's folders and files can only be read by you (the cache and the log were readable by others). The sentences of the summary are erased once it has been read, and the cache of call announcements keeps at most 100 recent ones.
+- **Security: stricter privileged helper.** It opens the databases one folder at a time without following links, checks that the `privileged` folder really belongs to the privileged group, accepts only regular files, and gives up its right entirely. The README now says what the helper allows.
+- Fixed: two readers could write the same copy at once (a call during the summary); a failed address book read was not retried for a minute.
+- Fixed: two summaries started together overwrote each other's sentences.
 - Fixed: a text starting with "-" was read by the eSpeak NG voice as an option (for example, reading a file aloud).
 - The package now requires `python3-sqlite` (caller names, summary and calendar failed silently without it), `pulseaudio`, `dbus` and `glib2`.
 
