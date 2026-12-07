@@ -59,9 +59,7 @@ install -Dm755 sailfish/notivox-place-entry %{buildroot}%{_libexecdir}/notivox/n
 for z in 1.0 1.25 1.5 1.5-large 1.75 2.0 2.5; do
     for d in icons icons-monochrome; do
         install -Dm644 icons/theme/icon-m-notivox-z$z.png \
-            %{buildroot}%{_datadir}/applications/notivox.desktop
-%{_datadir}/icons/hicolor/*/apps/notivox.png
-%{_datadir}/themes/sailfish-default/silica/z$z/$d/icon-m-notivox.png
+            %{buildroot}%{_datadir}/themes/sailfish-default/silica/z$z/$d/icon-m-notivox.png
     done
 done
 # Hidden launcher and package icon: their only use is to give the package a
