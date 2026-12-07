@@ -1,12 +1,19 @@
 Name:       notivox
-Version:    2.0.0
-Release:    1
+Version:    2.1.0
+# make-dist.sh replaces the Release of test builds (0.ci<run number>).
+Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
 License:    GPL-3.0-or-later
 URL:        https://github.com/solboki/notivox
 Source0:    %{name}-%{version}.tar.gz
 Source1:    piper-aarch64.tar.gz
 Requires:   python3-base
+# sqlite3 module: caller names, Events view summary, calendar
+Requires:   python3-sqlite
+# pactl, paplay; dbus-monitor, dbus-send; gdbus (uninstall)
+Requires:   pulseaudio
+Requires:   dbus
+Requires:   glib2
 Requires:   pyotherside-qml-plugin-python3-qt5
 Requires:   sailfishsilica-qt5
 Requires:   jolla-settings
@@ -61,6 +68,13 @@ for z in 1.0 1.25 1.5 1.5-large 1.75 2.0 2.5; do
             %{buildroot}%{_datadir}/themes/sailfish-default/silica/z$z/$d/icon-m-notivox.png
     done
 done
+# Hidden launcher and package icon: their only use is to give the package a
+# name and an icon in Harpoon and other stores.
+install -Dm644 rpm/notivox.desktop %{buildroot}%{_datadir}/applications/notivox.desktop
+for s in 86 108 128 172 256; do
+    install -Dm644 icons/notivox-$s.png \
+        %{buildroot}%{_datadir}/icons/hicolor/${s}x${s}/apps/notivox.png
+done
 install -Dm644 settings/notivox.json %{buildroot}%{_datadir}/jolla-settings/entries/notivox.json
 mkdir -p %{buildroot}%{_datadir}/translations
 for f in translations/*.qm; do
@@ -73,6 +87,17 @@ mkdir -p %{buildroot}%{_datadir}/notivox/piper
 cp -a piper-bin/piper/. %{buildroot}%{_datadir}/notivox/piper/
 
 %post
+# A "keep the voices and settings" choice only applies to the removal it was
+# made for: forget it once Notivox is installed again.
+u=$(getent passwd 100000 | cut -d: -f1)
+h=$(getent passwd 100000 | cut -d: -f6)
+if [ -n "$u" ] && [ -n "$h" ]; then
+    su "$u" -c "rm -f '$h/.config/notivox/keep-on-uninstall'" >/dev/null 2>&1 || :
+fi
+# The Settings app stays in memory (-prestart) and keeps the page's Python
+# module and shared QML it has loaded: close it, so that the next opening
+# uses this version of the page.
+pkill -u 100000 -f '^/usr/bin/jolla-settings' >/dev/null 2>&1 || :
 # Place l'entrée des Paramètres juste après « Sons et retours ».
 %{_libexecdir}/notivox/notivox-place-entry >/dev/null 2>&1 || :
 # Démarre (ou redémarre) le service pour l'utilisateur du téléphone.
@@ -87,6 +112,22 @@ fi
 
 %postun
 systemctl-user daemon-reload >/dev/null 2>&1 || :
+# Full removal (not an update): erase what Notivox left in the user's folder.
+# ~/.cache/notivox holds copies of the address book, the Events view and the
+# calendar, so it always goes. The voices and the settings go too, unless the
+# user ticked "Keep the voices and settings" before uninstalling from the
+# settings page (marker file ~/.config/notivox/keep-on-uninstall).
+if [ "$1" -eq 0 ]; then
+    u=$(getent passwd 100000 | cut -d: -f1)
+    h=$(getent passwd 100000 | cut -d: -f6)
+    if [ -n "$u" ] && [ -n "$h" ]; then
+        # Run as the user: never follow, as root, links the user controls.
+        su "$u" -c "rm -rf '$h/.cache/notivox'
+            if [ ! -e '$h/.config/notivox/keep-on-uninstall' ]; then
+                rm -rf '$h/.local/share/notivox' '$h/.config/notivox'
+            fi" >/dev/null 2>&1 || :
+    fi
+fi
 
 %files
 %license LICENSE
@@ -101,10 +142,18 @@ systemctl-user daemon-reload >/dev/null 2>&1 || :
 %{_datadir}/notivox
 %{_datadir}/jolla-settings/pages/notivox
 %verify(not md5 size mtime) %{_datadir}/jolla-settings/entries/notivox.json
+%{_datadir}/applications/notivox.desktop
+%{_datadir}/icons/hicolor/*/apps/notivox.png
 %{_datadir}/themes/sailfish-default/silica/z*/icons*/icon-m-notivox.png
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Mon Dec 07 2026 Boris Solodki <solboki@solodki.fr> - 2.1.0-1
+- Uninstall from the settings page (Advanced options), with the choice to
+  keep the voices and settings; uninstalling also erases Notivox's files in
+  the user's folder.
+- Package icon and hidden launcher, so Notivox appears in Harpoon.
+- RPM built by GitHub Actions.
 * Sat Nov 07 2026 Boris Solodki <solboki@solodki.fr> - 2.0.0-1
 - Spoken summary of the Events view (date, time, weather, today's
   appointments, notifications app by app), from the settings, Situations

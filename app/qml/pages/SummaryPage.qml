@@ -86,6 +86,7 @@ Page {
                 onTextChanged: {
                     if (!activeFocus || text === chosen || text.trim().length < 2) {
                         page.suggestions = []
+                        page.placeMessage = ""
                         searchTimer.stop()
                         return
                     }
@@ -105,13 +106,18 @@ Page {
                 id: searchTimer
                 interval: 400
                 onTriggered: {
-                    var q = placeField.text
                     page.placeMessage = NV.t("Recherche…", "Searching…")
-                    NV.py.call("notivox_ui.search_places", [q], function(list) {
-                        if (placeField.text !== q) return
-                        page.suggestions = list
-                        page.placeMessage = list.length === 0 ? NV.t("Aucune ville trouvée", "No town found") : ""
-                    })
+                    NV.py.call("notivox_ui.search_places_async", [placeField.text])
+                }
+            }
+            Connections {
+                target: NV
+                // Only the answer to the text still in the field counts: a
+                // newer search is under way otherwise.
+                onPlacesFound: {
+                    if (query !== placeField.text) return
+                    page.suggestions = list
+                    page.placeMessage = list.length === 0 ? NV.t("Aucune ville trouvée", "No town found") : ""
                 }
             }
             Repeater {

@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.1.0 (2026-12-07)
+
+- **Uninstall from the settings page**: Advanced options › Uninstall Notivox. The system removes the package, as for an app of the app grid. A switch keeps the voices and settings for a later reinstallation.
+- Uninstalling, from anywhere (settings page, Harpoon, `pkcon remove`), erases Notivox's files in your folder: the copies of the address book, the Events view and the calendar, and, unless you chose to keep them, the voices and settings.
+- New icon. Notivox appears in [Harpoon](https://github.com/JuhaniLehtimaeki/Harpoon) with its name and icon (hidden launcher, not shown in the app grid; from Harpoon it opens the settings page). QR code in the README.
+- The RPM is built by GitHub Actions; a version tag publishes the Release.
+- **Faster call announcements.** The main voice is loaded when the service starts, so the first announcement no longer waits one to two seconds for the model. The announcement prepared when the call arrives is reused instead of being synthesised a second time in parallel (the two syntheses wrote the same file, one failed and Piper was restarted); the address book is read once per call.
+- **Ringtone in the headset.** While it rings, Sailfish only plays the ringtone on the loudspeaker. Once Notivox has woken the Bluetooth headset for the announcement, it sends the ringtone there too, lowered while the announcement speaks. In the silent and vibrate profiles, you hear beeps in the headset instead of the ringtone. Can be turned off in the Incoming calls page.
+- **Music resumes after a call.** The players that were playing when the call came in are restarted once it is over and the headset is back in music mode. Can be turned off.
+- Fixed: music paused for a notification could restart under the ringtone, between two call announcements.
+- **Security: a message could control Notivox.** Notifications were read from the text printed by `dbus-monitor`, which shows line breaks as they are: an SMS or a chat message with a well-crafted text could pass for a command (read the whole Events view aloud on the loudspeaker, say anything, switch Notivox off). Messages are now read in binary form, as D-Bus sends them.
+- **Security: commands from other programs stay within the rules.** `Say`, `Summary`, `Test` and `TestVoice` signals may override the rules (headphones, pause, quiet hours) only when they carry the token that `notivox-ctl` and the settings page read in `~/.config/notivox`, out of reach of sandboxed apps. Without it, for example from `dbus-send` in Situations, they are obeyed within the rules.
+- Fixed: a press on the headset button during the summary could let one more sentence through.
+- **Privacy: no lasting copies.** The copies of the address book, the Events view and the calendar made by the privileged helper are erased as soon as they have been read (they stayed in `~/.cache/notivox`). Notivox's folders and files can only be read by you (the cache and the log were readable by others). The sentences of the summary are erased once it has been read, and the cache of call announcements keeps at most 100 recent ones.
+- **Security: stricter privileged helper.** It opens the databases one folder at a time without following links, checks that the `privileged` folder really belongs to the privileged group, accepts only regular files, and gives up its right entirely. The README now says what the helper allows.
+- Fixed: two readers could write the same copy at once (a call during the summary); a failed address book read was not retried for a minute.
+- Fixed: two summaries started together overwrote each other's sentences.
+- **More robust.** An unexpected error can no longer silence Notivox for good (the reading thread could stop while the service looked alive), and a malformed setting no longer stops the service. Stopping or updating Notivox while it speaks gives the sound back to the apps it muted and restarts the players it paused. A stream muted while another failed is no longer forgotten.
+- Fixed: the `pactl subscribe` that watches the headphones outlived a service that was killed. Each one holds a PulseAudio connection; past 64, PulseAudio refuses every new client, and nothing could be read aloud any more. It now ends with the service.
+- Installing or updating Notivox closes the Settings app, which kept the previous version of the page in memory until the phone restarted.
+- The weather town search no longer freezes the settings page, and "Searching…" no longer stays on screen.
+- GitHub Actions: only the release job, run for a version tag, may write to the repository.
+- Fixed: a text starting with "-" was read by the eSpeak NG voice as an option (for example, reading a file aloud).
+- The package now requires `python3-sqlite` (caller names, summary and calendar failed silently without it), `pulseaudio`, `dbus` and `glib2`.
+
 ## 2.0.0 (2026-11-07)
 
 First published version since 1.1.1. It gathers the development versions 1.2.0 to 1.7.1, detailed below.

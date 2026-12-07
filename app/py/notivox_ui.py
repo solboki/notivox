@@ -223,6 +223,13 @@ def resume():
 
 
 def _signal(member, *args):
+    # Token written by the service: the settings page may speak outside the
+    # usual rules (voice tests, summary button).
+    try:
+        with open(os.path.join(CONF_DIR, "control-token")) as f:
+            args += ("string:auth:" + f.read().strip(),)
+    except OSError:
+        pass
     subprocess.run(["dbus-send", "--session", "--type=signal",
                     "/org/notivox", "org.notivox.Control." + member]
                    + list(args), check=False)
@@ -260,6 +267,15 @@ def search_places(name, count=6):
                                        if x),
                     "lat": r["latitude"], "lon": r["longitude"]})
     return out
+
+
+def search_places_async(name):
+    """Same search in a thread: PyOtherSide runs one call at a time, and the
+    request may take seconds; the page stays responsive meanwhile. The
+    result comes back as the "places" event (query, list)."""
+    def run():
+        send("places", name, search_places(name))
+    threading.Thread(target=run, daemon=True).start()
 
 
 def set_place(place):
@@ -319,6 +335,31 @@ def service(action):
 
 def service_enabled():
     return not os.path.exists(DISABLED_MARK)
+
+
+KEEP_MARK = os.path.join(CONF_DIR, "keep-on-uninstall")
+
+
+def uninstall(keep):
+    """Asks Sailfish's installation handler to remove the notivox package,
+    as the app grid does. The package's removal script then erases the
+    user's Notivox files, except the voices and settings when keep is true
+    (marker file read by that script)."""
+    if keep:
+        os.makedirs(CONF_DIR, exist_ok=True)
+        open(KEEP_MARK, "w").close()
+    else:
+        try:
+            os.unlink(KEEP_MARK)
+        except FileNotFoundError:
+            pass
+    r = subprocess.run(["gdbus", "call", "--session",
+                        "--dest", "org.sailfishos.installationhandler",
+                        "--object-path", "/org/sailfishos/installationhandler",
+                        "--method", "org.sailfishos.installationhandler.removePackages",
+                        "['notivox']"],
+                       timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    return r.returncode == 0
 
 
 def journal(lines=60):

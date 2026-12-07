@@ -15,6 +15,7 @@ de synthèse vocale Piper est livré dans /usr/share/notivox/piper.
 Vibe-coded with Claude Opus 5.5. Licence : GPL-3.0-or-later.
 """
 
+import contextlib
 import json
 import os
 import queue
@@ -32,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -105,6 +106,13 @@ DEFAULT_CONFIG = {
         # Rallumer le son du casque Bluetooth, coupé par la sonnerie, le
         # temps de l'annonce
         "bt_wakeup": True,
+        # Send Sailfish's ringtone to the headset woken for the announcement
+        # (it otherwise only plays on the loudspeaker), lowered while
+        # Notivox speaks.
+        "ringtone_in_headset": True,
+        # Restart the music and podcasts that were playing when the call
+        # came in, once it is over (Sailfish leaves them paused).
+        "resume_music": True,
     },
     "schedule": {
         "enabled": False,
@@ -207,9 +215,16 @@ def read_json(path, default):
 def write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class Watched:
@@ -385,54 +400,71 @@ def parse_message(msg):
 
 
 def monitor(bus, matches, handler, name):
-    """Lance dbus-monitor et transmet chaque message à handler, en boucle
-    (avec redémarrage si dbus-monitor s'arrête)."""
-    cmd = ["dbus-monitor", "--" + bus] + matches
+    """Receives the messages matching the rules and passes each one to
+    handler(head, values), forever (reconnecting if the bus goes away).
+
+    Messages are read in binary form on a connection of our own. The text
+    printed by dbus-monitor, used before, could not be parsed safely: it
+    prints strings as they are, line breaks included, so a notification
+    text could forge a whole D-Bus message (a Control command, say)."""
     while True:
         try:
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, bufsize=0)
-        except OSError as exc:
-            log("impossible de lancer dbus-monitor (%s) : %s" % (name, exc))
-            time.sleep(30)
-            continue
-        dbg("écoute", name, "lancée")
-        buf = []
-
-        def flush():
-            for m in split_messages(buf):
+            conn = MiniBus(bus_address(bus))
+            _monitor_setup(conn, matches)
+            dbg("écoute", name, "lancée")
+            while True:
+                msg = conn.receive()
+                if msg is None:
+                    break
+                if msg["type"] not in (1, 4):
+                    continue
+                head = {"kind": "method call" if msg["type"] == 1
+                        else "signal",
+                        "path": msg.get(1, ""), "interface": msg.get(2, ""),
+                        "member": msg.get(3, ""),
+                        "destination": msg.get(6, ""),
+                        "sender": msg.get(7, "")}
                 try:
-                    handler(*parse_message(m))
+                    handler(head, msg["args"])
                 except Exception as exc:
                     log("erreur de traitement (%s) : %r" % (name, exc))
-            buf.clear()
-
-        # Lecture directe du descripteur : un readline() tamponné cacherait
-        # à select() des lignes déjà reçues.
-        fd = proc.stdout.fileno()
-        pending = b""
-        eof = False
-        while not eof:
-            ready, _, _ = select.select([fd], [], [], 0.4)
-            if ready:
-                chunk = os.read(fd, 65536)
-                if not chunk:
-                    eof = True
-                    chunk = b"\n"
-                pending += chunk
-                *lines, pending = pending.split(b"\n")
-                for raw in lines:
-                    line = raw.decode("utf-8", "replace") + "\n"
-                    if HEADER_RE.match(line) and buf:
-                        flush()
-                    buf.append(line)
-            elif buf:
-                # Rien de nouveau depuis 0,4 s : le message est complet.
-                flush()
-        flush()
-        proc.wait()
-        log("dbus-monitor (%s) s'est arrêté, relance dans 5 s" % name)
+        except Exception as exc:
+            log("écoute %s interrompue : %s" % (name, exc))
+        try:
+            conn.sock.close()
+        except Exception:
+            pass
+        log("écoute %s relancée dans 5 s" % name)
         time.sleep(5)
+
+
+def _monitor_setup(conn, matches):
+    """Monitor mode when the bus allows it (the session bus does), else
+    ordinary match rules: signals reach every listener, and method calls
+    (Notify) need eavesdropping."""
+    def wait_reply(serial):
+        while True:
+            m = conn.receive()
+            if m is None:
+                raise ConnectionError("bus fermé")
+            if m["type"] in (2, 3) and m.get(5) == serial:
+                return m
+    wait_reply(conn.hello)
+    s = conn.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                  "org.freedesktop.DBus.Monitoring", "BecomeMonitor", "asu",
+                  [matches, 0], wait=True)
+    if wait_reply(s)["type"] == 2:
+        return
+    for rule in matches:
+        if "type='signal'" not in rule:
+            rule += ",eavesdrop='true'"
+        s = conn.call("org.freedesktop.DBus", "/org/freedesktop/DBus",
+                      "org.freedesktop.DBus", "AddMatch", "s", [rule],
+                      wait=True)
+        r = wait_reply(s)
+        if r["type"] != 2:
+            raise ConnectionError("règle refusée : %s (%s)" % (
+                rule, r.get(4, "")))
 
 
 def dbus_send(bus, dest, path, method, *args, timeout=3):
@@ -598,6 +630,8 @@ def _read(data, pos, t):
         n = struct.unpack_from("<I", data, pos)[0]
         pos += 4
         elem = t[1:]
+        if elem == "y":           # byte array (notification images)
+            return bytes(data[pos:pos + n]), pos + n
         pos += -pos % _ALIGN[elem[0]]
         end, out = pos + n, []
         while pos < end:
@@ -613,13 +647,23 @@ def _read(data, pos, t):
     raise ValueError("type D-Bus non pris en charge : %s" % t)
 
 
+def bus_address(bus="session"):
+    if bus == "system":
+        return os.environ.get("DBUS_SYSTEM_BUS_ADDRESS") or \
+            "unix:path=/run/dbus/system_bus_socket"
+    return os.environ.get("DBUS_SESSION_BUS_ADDRESS") or \
+        "unix:path=/run/user/%d/dbus/user_bus_socket" % os.getuid()
+
+
+MAX_MESSAGE = 1 << 27     # the D-Bus specification's limit (128 MiB)
+
+
 class MiniBus:
     """Connexion minimale au bus de session : envoi et réception de
     messages, sans bibliothèque."""
 
     def __init__(self, address=None):
-        address = address or os.environ.get("DBUS_SESSION_BUS_ADDRESS") or \
-            "unix:path=/run/user/%d/dbus/user_bus_socket" % os.getuid()
+        address = address or bus_address("session")
         path = abstract = None
         for part in address.split(";")[0].split(":", 1)[1].split(","):
             k, _, v = part.partition("=")
@@ -696,8 +740,17 @@ class MiniBus:
         numéro, args), ou None si la connexion est fermée."""
         while True:
             if len(self.buf) >= 16:
-                blen, serial, flen = struct.unpack_from("<III", self.buf, 4)
+                # Lengths are read in the message's own byte order, so that
+                # a big-endian message (skipped below) does not throw the
+                # stream out of step.
+                order = {b"l": "<", b"B": ">"}.get(self.buf[0:1])
+                if order is None:
+                    raise ConnectionError("message D-Bus invalide")
+                blen, serial, flen = struct.unpack_from(order + "III",
+                                                        self.buf, 4)
                 hlen = 16 + flen + (-(16 + flen) % 8)
+                if hlen + blen > MAX_MESSAGE:
+                    raise ConnectionError("message D-Bus trop long")
                 if len(self.buf) >= hlen + blen:
                     data = self.buf[:hlen + blen]
                     self.buf = self.buf[hlen + blen:]
@@ -832,7 +885,9 @@ class MprisButton(threading.Thread):
         # Les flux audio ne sont rendus muets que si aucun lecteur pilotable
         # ne jouait : sinon, la pause suffit, et l'on risquerait de couper
         # le son d'une autre application.
-        self.muted = [] if playing else mute_media_streams()
+        self.muted = []
+        if not playing:
+            mute_media_streams(self.muted)
         dbg("lecteurs au début de la lecture :", players)
 
     def resume_others(self, skip=()):
@@ -1411,6 +1466,23 @@ class PiperPool:
                 self._kill(voice)
             raise RuntimeError("Piper n'a pas produit de son")
 
+    def warm(self, voice, speed):
+        """Starts the Piper process of a voice ahead of time, so that the
+        first announcement (a call, typically) does not wait for the model
+        to load."""
+        if not voice:
+            return
+        with self.lock:
+            ent = self.procs.get(voice)
+            if ent and ent[0].poll() is None and ent[2] == speed:
+                return
+            if ent:
+                self._kill(voice)
+            if len(self.procs) >= self.MAX:
+                return
+            self.procs[voice] = [self._spawn(voice, speed), time.time(),
+                                 speed]
+
     def _kill(self, voice):
         ent = self.procs.pop(voice, None)
         if ent:
@@ -1437,8 +1509,10 @@ class PiperPool:
 def espeak_synth(lang, text, out_path, speed):
     exe = os.path.join(PIPER_DIR, "espeak-ng")
     cmd = [exe, "--path=" + PIPER_DIR, "-v", lang,
-           "-s", str(int(165 * speed)), "-w", out_path, text]
-    subprocess.run(cmd, env=piper_env(), timeout=30,
+           "-s", str(int(165 * speed)), "-w", out_path, "--stdin"]
+    # The text goes through stdin: as an argument, a text starting with "-"
+    # would be read as an option (-f FILE reads a file aloud).
+    subprocess.run(cmd, env=piper_env(), timeout=30, input=text.encode(),
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not os.path.exists(out_path) or os.path.getsize(out_path) < 100:
         raise RuntimeError("eSpeak NG n'a pas produit de son")
@@ -1585,6 +1659,7 @@ class Speaker(threading.Thread):
         self.current = None      # (priorité, Popen du lecteur)
         self.last_spoken = ""
         self.last_error = ""
+        self.render_locks = {}
 
     def say(self, text, lang=None, prio=5, props_key="notification_props",
             tag=None, force=False, voice=None, done=None):
@@ -1636,22 +1711,40 @@ class Speaker(threading.Thread):
     def run(self):
         os.makedirs(CACHE_DIR, exist_ok=True)
         while True:
+            # Nothing may end this thread: Notivox would fall silent for
+            # good while still looking alive.
             try:
-                item = self.q.get(timeout=1.0)
-            except queue.Empty:
-                # Plus rien à dire (et pas de résumé en préparation) : la
-                # musique mise en pause reprend.
-                if BUTTON and not SUMMARY_BUSY[0]:
-                    BUTTON.set_active(False)
-                continue
-            prio, _seq, text, lang, props_key, tag, force, voice, done = item
-            try:
-                if self.speak(prio, text, lang, props_key, tag, force,
-                              voice) and done:
-                    done()
+                self._step()
             except Exception as exc:
-                self.last_error = str(exc)
-                log("échec de la lecture :", exc)
+                log("lecteur : erreur inattendue :", exc)
+                time.sleep(1)
+
+    def _step(self):
+        try:
+            item = self.q.get(timeout=1.0)
+        except queue.Empty:
+            # Plus rien à dire (et pas de résumé en préparation) : la
+            # musique mise en pause reprend.
+            # Not during a call, nor just after it: the music paused for a
+            # notification would restart under the ringtone, or before
+            # the headset is back in music mode.
+            with CALLS_LOCK:
+                calling = bool(CALLS)
+            if BUTTON and not SUMMARY_BUSY[0] and not calling and \
+                    time.time() - LAST_CALL_END[0] > 3:
+                try:
+                    BUTTON.set_active(False)
+                except Exception as exc:
+                    log("reprise de la musique impossible :", exc)
+            return
+        prio, _seq, text, lang, props_key, tag, force, voice, done = item
+        try:
+            if self.speak(prio, text, lang, props_key, tag, force,
+                          voice) and done:
+                done()
+        except Exception as exc:
+            self.last_error = str(exc)
+            log("échec de la lecture :", exc)
 
     def render(self, text, lang, want=None, cache=False, path=None):
         """Fabrique le fichier WAV d'un texte et renvoie (chemin, voix).
@@ -1675,9 +1768,17 @@ class Speaker(threading.Thread):
             d = os.path.join(CACHE_DIR, "calls")
             os.makedirs(d, exist_ok=True)
             out = os.path.join(d, key + ".wav")
-            if os.path.exists(out):
-                return out, voice
-            tmp = out + ".tmp.wav"
+            # The call announcement is prepared as soon as the call comes in
+            # and requested again when it is due: the second request waits
+            # for the first instead of synthesising the same file again.
+            with self.lock:
+                klock = self.render_locks.setdefault(key, threading.Lock())
+            with klock:
+                if os.path.exists(out):
+                    return out, voice
+                return self._render(text, lang, voice, speed, volume,
+                                    out + ".%d.tmp.wav" % threading.get_ident(),
+                                    out)
         elif path:
             tmp = out = path
         else:
@@ -1686,6 +1787,9 @@ class Speaker(threading.Thread):
                 n = self.seq
             tmp = out = os.path.join(CACHE_DIR, "say-%d-%d.wav" % (
                 os.getpid(), n % 4))
+        return self._render(text, lang, voice, speed, volume, tmp, out)
+
+    def _render(self, text, lang, voice, speed, volume, tmp, out):
         try:
             os.unlink(tmp)
         except FileNotFoundError:
@@ -1730,6 +1834,7 @@ class Speaker(threading.Thread):
                 (time.time() - CALLS[tag]["since"]))
         if BUTTON and not is_call and CFG.get("headset_button", True):
             BUTTON.set_active(True)
+        ducked = duck_ringtone() if is_call else []
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
         self.current = (prio, p, tag)
@@ -1742,6 +1847,8 @@ class Speaker(threading.Thread):
             p.kill()
         finally:
             self.current = None
+            if ducked:
+                restore_ringtone(ducked)
         self.last_spoken = text[:120]
         if p.returncode == 0:
             self.last_error = ""
@@ -1787,6 +1894,11 @@ def in_quiet_hours(now=None):
 
 CALLS = {}        # chemin oFono -> état et informations de l'appel
 CALLS_LOCK = threading.Lock()
+CALL_TEXT_LOCK = threading.Lock()
+# Players that were playing when the first call came in, restarted when the
+# last call is over.
+CALL_PLAYERS = []
+RINGTONE_DUCK = 30
 
 
 def in_call():
@@ -1896,7 +2008,22 @@ def title_of(app, summary, body):
     return first_sentence(body) or app
 
 
+SEEN_LOCK = threading.Lock()
+
+
+def seen_snapshot():
+    """Copy of the apps list, safe to write while notifications arrive."""
+    with SEEN_LOCK:
+        return {k: dict(v) if isinstance(v, dict) else v
+                for k, v in SEEN.items()}
+
+
 def remember_app(app, sample, hints):
+    with SEEN_LOCK:
+        _remember_app(app, sample, hints)
+
+
+def _remember_app(app, sample, hints):
     s = SEEN.get(app, {"count": 0})
     s["count"] = s.get("count", 0) + 1
     s["last"] = int(time.time())
@@ -1916,19 +2043,22 @@ def player_status(name):
     return str(st[0]) if st else ""
 
 
-def mute_media_streams():
+def mute_media_streams(muted=None):
     """Rend muets les flux audio de musique qui jouent encore (ceux qu'on
-    n'a pas pu mettre en pause). Renvoie leurs numéros."""
+    n'a pas pu mettre en pause). Renvoie leurs numéros.
+
+    muted: list the numbers are added to as they go, so that a failure
+    halfway never loses track of a stream already muted."""
+    muted = [] if muted is None else muted
     if not shutil.which("pactl"):
-        return []
+        return muted
     env = dict(os.environ, LC_ALL="C", LANG="C")
     try:
         out = subprocess.run(["pactl", "list", "sink-inputs"],
                              capture_output=True, text=True, timeout=4,
                              env=env).stdout
     except Exception:
-        return []
-    muted = []
+        return muted
     for block in re.split(r"\n(?=Sink Input #)", out):
         m = re.match(r"Sink Input #(\d+)", block.strip())
         if not m:
@@ -1941,18 +2071,25 @@ def mute_media_streams():
                 role in ("phone", "ringtone", "alarm", "notification",
                          "event", "voiceui", "feedback", "systemsound"):
             continue
-        if subprocess.run(["pactl", "set-sink-input-mute", m.group(1), "1"],
-                          timeout=4, env=env).returncode == 0:
-            muted.append(m.group(1))
+        try:
+            if subprocess.run(["pactl", "set-sink-input-mute", m.group(1),
+                               "1"], timeout=4, env=env).returncode == 0:
+                muted.append(m.group(1))
+        except Exception as exc:
+            dbg("flux %s non rendu muet : %s" % (m.group(1), exc))
     if muted:
         log("flux audio rendus muets pendant la lecture :", muted)
     return muted
 
 
-def unmute_streams(ids):
+def unmute_streams(ids, timeout=4):
     for i in ids:
-        subprocess.run(["pactl", "set-sink-input-mute", i, "0"], timeout=4,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(["pactl", "set-sink-input-mute", i, "0"],
+                           timeout=timeout, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            log("flux %s : son non rendu : %s" % (i, exc))
 
 
 def on_player_command(head):
@@ -2065,9 +2202,43 @@ def on_session_message(head, vals):
                 force="speaker" if speaker_ok else False)
 
 
+TOKEN_FILE = os.path.join(CONF_DIR, "control-token")
+
+
+def control_token():
+    """Secret shared with notivox-ctl and the settings page, in a file only
+    the user can read (sandboxed apps cannot). Created on first use."""
+    try:
+        with open(TOKEN_FILE, encoding="ascii") as f:
+            tok = f.read().strip()
+        if tok:
+            return tok
+    except FileNotFoundError:
+        pass
+    import secrets
+    tok = secrets.token_hex(16)
+    os.makedirs(CONF_DIR, exist_ok=True)
+    try:
+        fd = os.open(TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return control_token()
+    with os.fdopen(fd, "w", encoding="ascii") as f:
+        f.write(tok + "\n")
+    return tok
+
+
 def on_control(member, vals):
+    """Control signals can be sent by any program of the session. Only those
+    carrying the token (notivox-ctl, the settings page) may override the
+    rules (headphones, pause, quiet hours); the others are obeyed within
+    them."""
     global STATE
-    dbg("commande reçue :", member, vals)
+    trusted = False
+    if vals and isinstance(vals[-1], str) and vals[-1].startswith("auth:"):
+        import hmac
+        trusted = hmac.compare_digest(vals[-1][5:], control_token())
+        vals = vals[:-1]
+    dbg("commande reçue :", member, vals, "(fiable)" if trusted else "")
     st = read_json(STATE_FILE, DEFAULT_STATE)
     if member == "Enable":
         st["enabled"], st["pause_until"] = True, 0
@@ -2077,7 +2248,10 @@ def on_control(member, vals):
         st["enabled"] = not st.get("enabled", True)
         st["pause_until"] = 0
     elif member == "Pause":
-        minutes = int(vals[0]) if vals else 30
+        try:
+            minutes = max(1, min(int(vals[0]), 7 * 24 * 60)) if vals else 30
+        except (TypeError, ValueError):
+            return
         st["pause_until"] = int(time.time() + 60 * minutes)
     elif member == "Resume":
         st["pause_until"] = 0
@@ -2088,17 +2262,18 @@ def on_control(member, vals):
             if not lang:
                 lang = detect_language(text, candidate_langs(),
                                        CFG.get("language", "fr"))
-            SPEAKER.say(text, lang=lang, prio=1, force=True)
+            SPEAKER.say(text, lang=lang, prio=1, force=trusted)
         return
     elif member == "Summary":
         # « force » (bouton des réglages) : lu quoi qu'il arrive ;
         # « speaker » (notivox-ctl events-speakers) : sur le haut-parleur
         # s'il n'y a pas d'écouteurs.
         arg = str(vals[0]) if vals else ""
+        force = (True if arg == "force" else
+                 "speaker" if arg == "speaker" else False) if trusted \
+            else False
         threading.Thread(target=speak_summary, daemon=True, kwargs={
-            "manual": True,
-            "force": True if arg == "force" else
-            ("speaker" if arg == "speaker" else False)}).start()
+            "manual": True, "force": force}).start()
         return
     elif member == "Stop":
         stop_reading()
@@ -2107,12 +2282,12 @@ def on_control(member, vals):
         if vals and vals[0]:
             key = str(vals[0])
             lang = voice_lang(key)
-            SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=True,
-                        voice=key)
+            SPEAKER.say(phrase("test", lang), lang=lang, prio=1,
+                        force=trusted, voice=key)
         return
     elif member == "Test":
         lang = str(vals[0]) if vals and vals[0] else CFG.get("language", "fr")
-        SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=True)
+        SPEAKER.say(phrase("test", lang), lang=lang, prio=1, force=trusted)
         return
     else:
         return
@@ -2195,6 +2370,50 @@ def read_contact_rows(db):
     return out
 
 
+HELPER_LOCK = threading.Lock()
+
+
+def drop_copy(path):
+    """Erases a copy made by the helper, with SQLite's side files."""
+    for suffix in ("", "-wal", "-shm", "-journal", ".tmp", "-wal.tmp"):
+        try:
+            os.unlink(path + suffix)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            dbg("copie non effacée :", path + suffix, exc)
+
+
+@contextlib.contextmanager
+def privileged_copy(word, name):
+    """Has the helper copy a protected database (contacts, notifications,
+    calendar) into ~/.cache/notivox, yields the copy's path (or None), and
+    erases it afterwards: the copies never outlive their reading. One
+    helper run at a time, so that two readers never write the same copy."""
+    path = os.path.join(CACHE_DIR, name)
+    with HELPER_LOCK:
+        try:
+            if os.path.exists(HELPER):
+                try:
+                    subprocess.run([HELPER, word], timeout=5,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+                except Exception as exc:
+                    dbg("copie (%s) impossible : %s" % (word, exc))
+            yield path if os.path.exists(path) else None
+        finally:
+            drop_copy(path)
+
+
+def _read_contacts(uri):
+    import sqlite3
+    db = sqlite3.connect(uri, uri=True, timeout=1)
+    try:
+        return read_contact_rows(db)
+    finally:
+        db.close()
+
+
 def contact_rows():
     """Lit les couples (nom, numéro) du carnet d'adresses de Sailfish.
 
@@ -2206,36 +2425,28 @@ def contact_rows():
     if _contacts["rows"] is not None and now - _contacts["time"] < 60:
         return _contacts["rows"]
     rows = None
-    for attempt in ("direct", "assistant"):
-        path = CONTACTS_DB
-        if attempt == "assistant":
-            if not os.path.exists(HELPER):
-                break
+    try:
+        rows = _read_contacts("file:%s?mode=ro" % CONTACTS_DB)
+        dbg("carnet lu (direct) : %d numéros" % len(rows))
+    except Exception as exc:
+        dbg("carnet illisible (direct) : %s" % exc)
+        _contacts["error"] = "direct : %s" % exc
+    if rows is None and os.path.exists(HELPER):
+        with privileged_copy("contacts", "contacts.db") as path:
             try:
-                subprocess.run([HELPER, "contacts"], timeout=5,
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-            except Exception:
-                break
-            path = os.path.join(CACHE_DIR, "contacts.db")
-        try:
-            import sqlite3
-            # La copie privée s'ouvre normalement : en lecture seule, SQLite
-            # refuse une base en mode WAL dont le fichier -shm manque.
-            uri = ("file:%s?mode=ro" % path) if attempt == "direct" \
-                else ("file:%s" % path)
-            db = sqlite3.connect(uri, uri=True,
-                                 timeout=1)
-            try:
-                rows = read_contact_rows(db)
-            finally:
-                db.close()
-            dbg("carnet lu (%s) : %d numéros" % (attempt, len(rows)))
-            break
-        except Exception as exc:
-            dbg("carnet illisible (%s) : %s" % (attempt, exc))
-            _contacts["error"] = "%s : %s" % (attempt, exc)
-    _contacts["rows"], _contacts["time"] = rows or [], now
+                if not path:
+                    raise RuntimeError("pas de copie")
+                # La copie privée s'ouvre normalement : en lecture seule,
+                # SQLite refuse une base en mode WAL dont le -shm manque.
+                rows = _read_contacts("file:%s" % path)
+                dbg("carnet lu (assistant) : %d numéros" % len(rows))
+            except Exception as exc:
+                dbg("carnet illisible (assistant) : %s" % exc)
+                _contacts["error"] = "assistant : %s" % exc
+    # A failure (a copy taken while the address book was being written,
+    # for example) is retried after 5 s, not 60.
+    _contacts["rows"] = rows or []
+    _contacts["time"] = now if rows is not None else now - 55
     return _contacts["rows"]
 
 
@@ -2251,6 +2462,13 @@ def lookup_contact(number):
 
 def call_text(path):
     """Phrase d'annonce d'un appel, ou "" s'il ne faut rien dire."""
+    # Preparation and announcement ask at the same moment: the address
+    # book is read once.
+    with CALL_TEXT_LOCK:
+        return _call_text(path)
+
+
+def _call_text(path):
     with CALLS_LOCK:
         c = CALLS.get(path)
         if not c:
@@ -2333,7 +2551,136 @@ def announce_call(path):
     if reason:
         dbg("appel non annoncé (%s)" % reason)
         return
+    if cc.get("ringtone_in_headset", True):
+        kind, sink = audio_route()
+        if kind == "bluetooth" and sink:
+            ringtone_to(sink)
     SPEAKER.say(text, lang=lang, prio=1, props_key="call_props", tag=path)
+
+
+def ringtone_inputs():
+    """[(sink input number, sink number)] of the ringtone being played by
+    Sailfish's feedback daemon (ngfd)."""
+    if not shutil.which("pactl"):
+        return []
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+    except Exception:
+        return []
+    found = []
+    for block in re.split(r"\n(?=Sink Input #)", out):
+        m = re.match(r"Sink Input #(\d+)", block.strip())
+        sink = re.search(r"^\s*Sink: (\d+)", block, re.M)
+        vol = re.search(r"^\s*Volume:.*?(\d+)%", block, re.M)
+        if m and sink and 'application.name = "ngfd"' in block and \
+                'media.title = "Notivox"' not in block:
+            found.append((m.group(1), sink.group(1),
+                          int(vol.group(1)) if vol else 100))
+    return found
+
+
+def bluetooth_sink_numbers():
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sinks"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+    except Exception:
+        return set()
+    return {line.split("\t")[0] for line in out.splitlines()
+            if "\tbluez_sink." in line}
+
+
+def ringtone_to(sink):
+    """Moves the ringtone to the headset that was woken for the
+    announcement: during the ringing, Sailfish only plays it on the
+    loudspeaker."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    for num, _sink, _vol in ringtone_inputs():
+        r = subprocess.run(["pactl", "move-sink-input", num, sink],
+                           timeout=4, env=env, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        dbg("sonnerie %s envoyée au casque (code %d)" % (num, r.returncode))
+
+
+def duck_ringtone():
+    """Lowers the ringtone while the call announcement plays, when it is in
+    the headset (on the loudspeaker it does not cover the voice). Returns
+    [(stream, previous volume)] for restore_ringtone()."""
+    if not CFG.get("calls", {}).get("ringtone_in_headset", True):
+        return []
+    bt = bluetooth_sink_numbers()
+    changed = []
+    for num, sink, vol in ringtone_inputs():
+        if sink in bt and _sink_input_volume(num, vol * RINGTONE_DUCK // 100):
+            changed.append((num, vol))
+    return changed
+
+
+def restore_ringtone(changed):
+    for num, vol in changed:
+        _sink_input_volume(num, vol)
+
+
+def _sink_input_volume(num, percent):
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        return subprocess.run(["pactl", "set-sink-input-volume", num,
+                               "%d%%" % percent], timeout=4, env=env,
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode == 0
+    except Exception:
+        return False
+
+
+def remember_call_players():
+    """At the start of the first call: the players that are playing, before
+    Sailfish pauses them."""
+    if not CFG.get("calls", {}).get("resume_music", True) or not BUTTON:
+        return
+    try:
+        playing = [n for n, (_u, st) in BUTTON.player_states().items()
+                   if st == "Playing"]
+    except Exception as exc:
+        dbg("lecteurs illisibles :", exc)
+        return
+    with CALLS_LOCK:
+        CALL_PLAYERS[:] = playing
+    if playing:
+        dbg("lecteurs à relancer après l'appel :", playing)
+
+
+def resume_call_players():
+    """After the last call: restart the players that were playing, once the
+    headset is back in music mode."""
+    with CALLS_LOCK:
+        names, CALL_PLAYERS[:] = list(CALL_PLAYERS), []
+    if not names:
+        return
+    for _ in range(50):
+        time.sleep(0.1)
+        with CALLS_LOCK:
+            if CALLS:      # a new call came in meanwhile
+                return
+        cards = pactl_cards()
+        if not any(n.startswith("bluez_card") and a == "off"
+                   for n, a, _p in cards):
+            break
+    time.sleep(1.0)
+    with CALLS_LOCK:
+        if CALLS:
+            return
+    for name in names:
+        if player_status(name) == "Playing":
+            continue
+        if BUTTON:
+            BUTTON.ignore_until = time.time() + 1.5
+        dbus_send("session", name, MPRIS_PATH,
+                  "org.mpris.MediaPlayer2.Player.Play")
+        log("lecture reprise après l'appel :", name)
 
 
 def on_ofono_message(head, vals):
@@ -2342,6 +2689,11 @@ def on_ofono_message(head, vals):
     if member == "CallAdded" and len(vals) >= 2:
         cpath, props = vals[0], vals[1] if isinstance(vals[1], dict) else {}
         state = str(props.get("State", ""))
+        with CALLS_LOCK:
+            first = not CALLS
+        if first:
+            threading.Thread(target=remember_call_players,
+                             daemon=True).start()
         with CALLS_LOCK:
             CALLS[cpath] = {"state": state,
                             "number": str(props.get("LineIdentification", "")),
@@ -2355,7 +2707,11 @@ def on_ofono_message(head, vals):
         LAST_CALL_END[0] = time.time()
         with CALLS_LOCK:
             CALLS.pop(vals[0], None)
+            last = not CALLS
         SPEAKER.cancel(vals[0])
+        if last:
+            threading.Thread(target=resume_call_players,
+                             daemon=True).start()
         dbg("appel retiré", vals[0])
     elif member == "PropertyChanged" and len(vals) >= 2 and \
             head.get("interface") == "org.ofono.VoiceCall":
@@ -2415,23 +2771,23 @@ def notification_type(app, category):
     return "other"
 
 
-def events_db_path():
-    """Copie fraîche de la base des notifications, ou None."""
+@contextlib.contextmanager
+def events_db():
+    """Path of the notifications database (a fresh private copy, erased
+    after use), or None."""
     if EVENTS_DB:
-        return EVENTS_DB
-    if not os.path.exists(HELPER):
-        return None
-    try:
-        subprocess.run([HELPER, "notifications"], timeout=5,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as exc:
-        dbg("copie des notifications impossible :", exc)
-        return None
-    path = os.path.join(CACHE_DIR, "notifications.db")
-    return path if os.path.exists(path) else None
+        yield EVENTS_DB
+        return
+    with privileged_copy("notifications", "notifications.db") as path:
+        yield path
 
 
 def read_events():
+    with events_db() as path:
+        return _read_events(path)
+
+
+def _read_events(path):
     """Notifications présentes dans la Vue Événements, de la plus ancienne
     à la plus récente : liste de dict (id, app, summary, body, category,
     removable, type).
@@ -2439,7 +2795,6 @@ def read_events():
     Sailfish (lipstick) garde ces notifications dans une base SQLite. Il
     l'écrit avec quelques secondes de retard : une notification arrivée
     juste avant le résumé peut manquer."""
-    path = events_db_path()
     if not path:
         raise RuntimeError("base des notifications introuvable")
     import sqlite3
@@ -2566,24 +2921,20 @@ def weather_phrase(lang):
 # Agenda : rendez-vous restants de la journée
 # ---------------------------------------------------------------------------
 
-def calendar_db_path():
+@contextlib.contextmanager
+def calendar_db():
     """Base de l'agenda de Sailfish (mkcal), lue directement si possible,
-    sinon par une copie de l'assistant (elle est réservée au groupe
-    « privileged »)."""
+    sinon par une copie de l'assistant, effacée après usage (elle est
+    réservée au groupe « privileged »)."""
     if CALENDAR_DB:
-        return CALENDAR_DB
+        yield CALENDAR_DB
+        return
     plain = os.path.join(HOME, ".local/share/system/Calendar/mkcal/db")
     if os.access(plain, os.R_OK):
-        return plain
-    if os.path.exists(HELPER):
-        try:
-            subprocess.run([HELPER, "calendar"], timeout=5,
-                           stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL)
-        except Exception as exc:
-            dbg("copie de l'agenda impossible :", exc)
-    path = os.path.join(CACHE_DIR, "calendar.db")
-    return path if os.path.exists(path) else None
+        yield plain
+        return
+    with privileged_copy("calendar", "calendar.db") as path:
+        yield path
 
 
 def _local_dt(secs, secs_local, tz):
@@ -2682,16 +3033,10 @@ def occurs_on(rule, start, day):
     return True
 
 
-def today_agenda(now=None):
-    """Rendez-vous restants aujourd'hui : liste de (début ou None pour une
-    journée entière, titre), dans l'ordre."""
-    import datetime
+def _read_calendar(path):
+    """Calendars hidden, recurrence rules, extra and excluded dates, and
+    events, read from the mkcal database."""
     import sqlite3
-    path = calendar_db_path()
-    if not path:
-        raise RuntimeError("agenda introuvable")
-    now_dt = datetime.datetime.fromtimestamp(now or time.time())
-    today = now_dt.date()
     db = sqlite3.connect("file:%s" % path, uri=True, timeout=2)
     try:
         hidden = set()
@@ -2728,6 +3073,20 @@ def today_agenda(now=None):
             "AND (DateDeleted IS NULL OR DateDeleted = 0)").fetchall()
     finally:
         db.close()
+    return hidden, rules, extra, excluded, comps
+
+
+def today_agenda(now=None):
+    """Rendez-vous restants aujourd'hui : liste de (début ou None pour une
+    journée entière, titre), dans l'ordre."""
+    import datetime
+    import sqlite3
+    now_dt = datetime.datetime.fromtimestamp(now or time.time())
+    today = now_dt.date()
+    with calendar_db() as path:
+        if not path:
+            raise RuntimeError("agenda introuvable")
+        hidden, rules, extra, excluded, comps = _read_calendar(path)
     # Occurrences modifiées : elles remplacent celle de l'événement parent.
     moved = set()
     for c in comps:
@@ -2980,14 +3339,19 @@ def speak_summary(manual=False, force=False):
     sc = CFG.get("summary", {})
     clear = sc.get("clear_after", False)
     beep = sc.get("beep", True)
-    d = os.path.join(CACHE_DIR, "summary")
-    os.makedirs(d, exist_ok=True)
     log("résumé : %d notifications, %d éléments" % (len(events),
                                                      len(parts)))
     SPEAKER.cancel("summary")
     SUMMARY_RUN[0] += 1
     run = SUMMARY_RUN[0]
-    SUMMARY_BUSY[0] = True
+    # One folder per summary: a summary started while another is being
+    # prepared does not overwrite its sentences. Erased by clean_cache()
+    # once Notivox has nothing more to say (the sentences hold the text of
+    # private messages).
+    d = os.path.join(CACHE_DIR, "summary", str(run))
+    with CACHE_LOCK:
+        SUMMARY_BUSY[0] = True
+        os.makedirs(d, exist_ok=True)
     try:
         _queue_summary(parts, d, clear, beep, force, run)
     finally:
@@ -3012,12 +3376,32 @@ def _queue_summary(parts, d, clear, beep, force, run):
         except Exception as exc:
             log("phrase du résumé non préparée :", exc)
             continue
+        # A press on the headset button may have come during the synthesis.
+        if SUMMARY_RUN[0] != run:
+            dbg("résumé abandonné")
+            return
         done = None
         if clear and pids:
             done = (lambda x=tuple(pids): close_notifications(x))
         # Priorité 3 : après un appel, avant les nouvelles notifications.
         SPEAKER.say(("wav", wav, voice or "espeak", text), lang=plang,
                     prio=3, tag="summary", force=force, done=done)
+
+
+def _die_with_parent():
+    """preexec_fn: the child gets SIGTERM when the thread that started it
+    ends (here, the service itself). Without it, a "pactl subscribe" left
+    behind by each stopped service holds a PulseAudio connection for good;
+    PulseAudio accepts 64, then refuses every new client, Notivox's voice
+    included."""
+    try:
+        import ctypes
+        ctypes.CDLL(None, use_errno=True).prctl(1, signal.SIGTERM, 0, 0, 0)
+    except Exception:
+        pass
+
+
+WATCHERS = []     # long-lived child processes, stopped with the service
 
 
 def headset_watch():
@@ -3055,10 +3439,12 @@ def headset_watch():
         try:
             proc = subprocess.Popen(["pactl", "subscribe"], env=env,
                                     stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, text=True)
+                                    stderr=subprocess.DEVNULL, text=True,
+                                    preexec_fn=_die_with_parent)
         except OSError:
             time.sleep(30)
             continue
+        WATCHERS[:] = [proc]
         for line in proc.stdout:
             if re.search(r"'(new|change|remove)' on (sink|card) ", line):
                 # On laisse le casque s'installer avant de regarder.
@@ -3156,6 +3542,64 @@ def migrate(cfg):
     return changed
 
 
+CACHE_LOCK = threading.Lock()
+CALLS_CACHE_MAX = 100
+CALLS_CACHE_DAYS = 30
+
+
+def clean_cache(startup=False):
+    """Erases the summary sentences once nothing is being read, and keeps
+    the call announcements cache small (they hold callers' names)."""
+    with CACHE_LOCK:
+        idle = startup or (not SUMMARY_BUSY[0] and SPEAKER is not None and
+                           SPEAKER.q.empty() and SPEAKER.current is None)
+        if idle:
+            shutil.rmtree(os.path.join(CACHE_DIR, "summary"),
+                          ignore_errors=True)
+    d = os.path.join(CACHE_DIR, "calls")
+    try:
+        files = [os.path.join(d, f) for f in os.listdir(d)]
+    except OSError:
+        return
+    files.sort(key=lambda f: os.path.getmtime(f) if os.path.exists(f)
+               else 0, reverse=True)
+    limit = time.time() - CALLS_CACHE_DAYS * 86400
+    for n, f in enumerate(files):
+        try:
+            if n >= CALLS_CACHE_MAX or os.path.getmtime(f) < limit or \
+                    ".tmp" in f:
+                if not startup and ".tmp" in f and \
+                        os.path.getmtime(f) > time.time() - 60:
+                    continue      # being written
+                os.unlink(f)
+        except OSError:
+            pass
+
+
+def make_private():
+    """Notivox's files hold private things (copies of the address book,
+    message texts, callers' names, the log): only the user may read them.
+    Older versions created them readable by others."""
+    os.umask(0o077)
+    for d in (CONF_DIR, VOICE_DIR, CACHE_DIR):
+        os.makedirs(d, exist_ok=True)
+    for top in (CONF_DIR, CACHE_DIR):
+        for root, dirs, files in os.walk(top):
+            for name in dirs:
+                _chmod(os.path.join(root, name), 0o700)
+            for name in files:
+                _chmod(os.path.join(root, name), 0o600)
+        _chmod(top, 0o700)
+
+
+def _chmod(path, mode):
+    try:
+        if not os.path.islink(path):
+            os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def main():
     global CFG, STATE, SPEAKER, SEEN, BUTTON
     if "--version" in sys.argv:
@@ -3173,10 +3617,13 @@ def main():
         if not name:
             try:
                 import sqlite3
-                db = sqlite3.connect(os.path.join(CACHE_DIR, "contacts.db"))
-                for t, cols in contacts_schema(db).items():
-                    print("  %s : %s" % (t, ", ".join(cols)))
-                db.close()
+                with privileged_copy("contacts", "contacts.db") as path:
+                    if not path:
+                        raise RuntimeError("pas de copie du carnet")
+                    db = sqlite3.connect(path)
+                    for t, cols in contacts_schema(db).items():
+                        print("  %s : %s" % (t, ", ".join(cols)))
+                    db.close()
             except Exception as exc:
                 print("structure illisible :", exc)
         return
@@ -3188,10 +3635,11 @@ def main():
             print("lecture impossible :", exc)
             try:
                 import sqlite3
-                db = sqlite3.connect(os.path.join(CACHE_DIR,
-                                                  "notifications.db"))
-                for t in ("notifications", "hints"):
-                    print("  %s : %s" % (t, ", ".join(_columns(db, t))))
+                with events_db() as path:
+                    db = sqlite3.connect(path)
+                    for t in ("notifications", "hints"):
+                        print("  %s : %s" % (t, ", ".join(_columns(db, t))))
+                    db.close()
             except Exception:
                 pass
             return
@@ -3228,9 +3676,13 @@ def main():
             "--force" not in sys.argv:
         log("service désactivé dans les réglages : arrêt")
         return
+    make_private()
     log("démarrage, version", VERSION)
-    for d in (CONF_DIR, VOICE_DIR, CACHE_DIR):
-        os.makedirs(d, exist_ok=True)
+    clean_cache(startup=True)
+    try:
+        control_token()
+    except OSError as exc:
+        log("jeton de commande non créé :", exc)
     cfg_w = Watched(CONFIG_FILE, DEFAULT_CONFIG)
     st_w = Watched(STATE_FILE, DEFAULT_STATE)
     CFG = cfg_w.load()
@@ -3252,6 +3704,14 @@ def main():
                 pass
 
     pool = PiperPool()
+
+    def warm():
+        try:
+            pool.warm(choose_voice(CFG.get("language", "fr")),
+                      float(CFG.get("speed", 1.0) or 1.0))
+        except Exception as exc:
+            dbg("préchargement de la voix impossible :", exc)
+    threading.Thread(target=warm, daemon=True).start()
     SPEAKER = Speaker(pool)
     SPEAKER.start()
     BUTTON = MprisButton(on_stop=stop_reading, on_next=lambda:
@@ -3259,9 +3719,24 @@ def main():
     BUTTON.start()
 
     def stop(*_):
-        pool.stop()
-        if SEEN_DIRTY[0]:
-            write_json(SEEN_FILE, SEEN)
+        """Stopping (update, restart, switch off) while speaking: give the
+        sound back to the muted streams and restart the paused players.
+        No lock is taken here: the main thread may hold one."""
+        try:
+            if BUTTON:
+                unmute_streams(list(BUTTON.muted), timeout=1)
+                for name in list(BUTTON.paused):
+                    dbus_send("session", name, MPRIS_PATH,
+                              "org.mpris.MediaPlayer2.Player.Play",
+                              timeout=1)
+            for ent in list(pool.procs.values()):
+                ent[0].kill()
+            for proc in list(WATCHERS):
+                proc.kill()
+            if SEEN_DIRTY[0]:
+                write_json(SEEN_FILE, dict(SEEN))
+        except BaseException:
+            pass
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -3284,46 +3759,77 @@ def main():
     last_status = last_seen = last_clean = 0
     while True:
         time.sleep(0.5)
-        now = time.time()
-        if cfg_w.changed():
-            CFG = cfg_w.load()
-            dbg("réglages relus")
-        if st_w.changed():
-            STATE = st_w.load()
-            dbg("état relu :", STATE)
-        with CALLS_LOCK:
-            for c in CALLS.values():
-                c.pop("pending", None)
-        cc = CFG.get("calls", {})
-        first = float(cc.get("first_delay", 1.5))
-        interval = max(2.0, float(cc.get("interval", 6)))
-        repeat = max(1, int(cc.get("repeat", 3)))
-        with CALLS_LOCK:
-            due = [p for p, c in CALLS.items()
-                   if c["state"] in ("incoming", "waiting")
-                   and c.get("sched", 0) < repeat
-                   and now >= c["since"] + first + c.get("sched", 0) *
-                   interval]
-            for p in due:
-                CALLS[p]["sched"] = CALLS[p].get("sched", 0) + 1
+        # One bad setting must not stop the service: the error is logged
+        # and the next round tried.
+        try:
+            last_status, last_seen, last_clean = main_round(
+                cfg_w, st_w, pool, warm, last_status, last_seen, last_clean)
+        except Exception as exc:
+            log("boucle principale :", exc)
+            time.sleep(5)
+
+
+def number(value, default):
+    """A setting read as a number, or its default if it is not one."""
+    try:
+        v = float(value)
+        return v if v == v else default      # NaN
+    except (TypeError, ValueError):
+        return default
+
+
+def main_round(cfg_w, st_w, pool, warm, last_status, last_seen,
+               last_clean):
+    """One round of the main loop: settings, call announcements, status,
+    apps list, cleaning."""
+    global CFG, STATE
+    now = time.time()
+    if cfg_w.changed():
+        CFG = cfg_w.load()
+        dbg("réglages relus")
+    if st_w.changed():
+        STATE = st_w.load()
+        dbg("état relu :", STATE)
+    with CALLS_LOCK:
+        for c in CALLS.values():
+            c.pop("pending", None)
+    cc = CFG.get("calls", {})
+    cc = cc if isinstance(cc, dict) else {}
+    first = number(cc.get("first_delay"), 0.0)
+    interval = max(2.0, number(cc.get("interval"), 6.0))
+    repeat = max(1, int(number(cc.get("repeat"), 3)))
+    with CALLS_LOCK:
+        due = [p for p, c in CALLS.items()
+               if c["state"] in ("incoming", "waiting")
+               and c.get("sched", 0) < repeat
+               and now >= c["since"] + first + c.get("sched", 0) *
+               interval]
         for p in due:
-            threading.Thread(target=announce_call, args=(p,),
-                             daemon=True).start()
-        if now - last_status > 5:
-            write_status(pool)
-            last_status = now
-        if SEEN_DIRTY[0] and now - last_seen > 10:
-            SEEN_DIRTY[0] = False
-            try:
-                write_json(SEEN_FILE, SEEN)
-            except Exception as exc:
-                log("liste des applications non écrite :", exc)
-            last_seen = now
-        if now - last_clean > 30:
-            # La voix de la langue principale reste chargée : une annonce
-            # d'appel n'attend pas le chargement du modèle.
-            pool.cleanup(keep=choose_voice(CFG.get("language", "fr")))
-            last_clean = now
+            CALLS[p]["sched"] = CALLS[p].get("sched", 0) + 1
+    for p in due:
+        threading.Thread(target=announce_call, args=(p,),
+                         daemon=True).start()
+    if now - last_status > 5:
+        write_status(pool)
+        last_status = now
+    if SEEN_DIRTY[0] and now - last_seen > 10:
+        SEEN_DIRTY[0] = False
+        try:
+            write_json(SEEN_FILE, seen_snapshot())
+        except Exception as exc:
+            log("liste des applications non écrite :", exc)
+        last_seen = now
+    if now - last_clean > 30:
+        # La voix de la langue principale reste chargée : une annonce
+        # d'appel n'attend pas le chargement du modèle.
+        pool.cleanup(keep=choose_voice(CFG.get("language", "fr")))
+        # ... and is started again if it stopped (new voice or speed,
+        # crash).
+        if not CALLS:
+            threading.Thread(target=warm, daemon=True).start()
+        clean_cache()
+        last_clean = now
+    return last_status, last_seen, last_clean
 
 
 if __name__ == "__main__":
