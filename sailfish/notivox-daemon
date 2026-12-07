@@ -2426,24 +2426,39 @@ def ringtone_inputs():
     return found
 
 
-def bluetooth_sink_numbers():
+def sink_names():
+    """{sink number: sink name}."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
     try:
         out = subprocess.run(["pactl", "list", "short", "sinks"],
                              capture_output=True, text=True, timeout=4,
                              env=env).stdout
     except Exception:
-        return set()
-    return {line.split("\t")[0] for line in out.splitlines()
-            if "\tbluez_sink." in line}
+        return {}
+    return {f[0]: f[1] for f in (line.split("\t") for line in
+                                 out.splitlines()) if len(f) > 1}
+
+
+def bluetooth_sink_numbers():
+    return {n for n, name in sink_names().items()
+            if name.startswith("bluez_sink.")}
 
 
 def ringtone_to(sink):
     """Moves the ringtone to the headset that was woken for the
     announcement: during the ringing, Sailfish only plays it on the
     loudspeaker."""
+    # Vibrate or silent profile: Sailfish sends the ringtone to the null
+    # sink on purpose. Bringing it to the headset would make it heard (as
+    # beeps).
+    if silent_profile():
+        return
     env = dict(os.environ, LC_ALL="C", LANG="C")
-    for num, _sink, _vol in ringtone_inputs():
+    names = sink_names()
+    for num, cur, _vol in ringtone_inputs():
+        if names.get(cur, "sink.null") == "sink.null":
+            dbg("sonnerie %s muette (profil silencieux) : laissée" % num)
+            continue
         r = subprocess.run(["pactl", "move-sink-input", num, sink],
                            timeout=4, env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
