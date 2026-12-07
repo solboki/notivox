@@ -162,6 +162,12 @@ check "nom du contact trouvé" "] vers défaut : Appel de Jean Dupont" 2
 check "notification ignorée pendant l'appel" "appel en cours"
 check "appel masqué annoncé" "] vers défaut : Appel masqué"
 plays "trois annonces d'appel" 3
+# A malformed setting must not stop the service nor the announcements.
+run call '{"apps": {"WhatsApp": {"arrival": "full"}}, "debug": true, "calls": {"repeat": "deux", "interval": null, "first_delay": "x"}}' 6
+if grep -qF "] vers défaut : Appel de Jean Dupont" "$LOG"; then
+    echo "ok    réglage d'appel invalide : appel annoncé quand même"
+else echo "ÉCHEC réglage d'appel invalide : appel non annoncé"; FAIL=1; fi
+check "réglage d'appel invalide : pas d'erreur de la boucle" "boucle principale" 0
 
 echo "== commandes (Situations)"
 run control '{"apps": {"WhatsApp": {"arrival": "full"}}, "debug": true}' 8

@@ -269,6 +269,15 @@ def search_places(name, count=6):
     return out
 
 
+def search_places_async(name):
+    """Same search in a thread: PyOtherSide runs one call at a time, and the
+    request may take seconds; the page stays responsive meanwhile. The
+    result comes back as the "places" event (query, list)."""
+    def run():
+        send("places", name, search_places(name))
+    threading.Thread(target=run, daemon=True).start()
+
+
 def set_place(place):
     keep = {k: place[k] for k in ("name", "label", "lat", "lon")
             if k in place}

@@ -215,9 +215,16 @@ def read_json(path, default):
 def write_json(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp")
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class Watched:
@@ -878,7 +885,9 @@ class MprisButton(threading.Thread):
         # Les flux audio ne sont rendus muets que si aucun lecteur pilotable
         # ne jouait : sinon, la pause suffit, et l'on risquerait de couper
         # le son d'une autre application.
-        self.muted = [] if playing else mute_media_streams()
+        self.muted = []
+        if not playing:
+            mute_media_streams(self.muted)
         dbg("lecteurs au début de la lecture :", players)
 
     def resume_others(self, skip=()):
@@ -1702,31 +1711,40 @@ class Speaker(threading.Thread):
     def run(self):
         os.makedirs(CACHE_DIR, exist_ok=True)
         while True:
+            # Nothing may end this thread: Notivox would fall silent for
+            # good while still looking alive.
             try:
-                item = self.q.get(timeout=1.0)
-            except queue.Empty:
-                # Plus rien à dire (et pas de résumé en préparation) : la
-                # musique mise en pause reprend.
-                # Not during a call, nor just after it: the music paused for a
-                # notification would restart under the ringtone, or before
-                # the headset is back in music mode.
-                with CALLS_LOCK:
-                    calling = bool(CALLS)
-                if BUTTON and not SUMMARY_BUSY[0] and not calling and \
-                        time.time() - LAST_CALL_END[0] > 3:
-                    try:
-                        BUTTON.set_active(False)
-                    except Exception as exc:
-                        log("reprise de la musique impossible :", exc)
-                continue
-            prio, _seq, text, lang, props_key, tag, force, voice, done = item
-            try:
-                if self.speak(prio, text, lang, props_key, tag, force,
-                              voice) and done:
-                    done()
+                self._step()
             except Exception as exc:
-                self.last_error = str(exc)
-                log("échec de la lecture :", exc)
+                log("lecteur : erreur inattendue :", exc)
+                time.sleep(1)
+
+    def _step(self):
+        try:
+            item = self.q.get(timeout=1.0)
+        except queue.Empty:
+            # Plus rien à dire (et pas de résumé en préparation) : la
+            # musique mise en pause reprend.
+            # Not during a call, nor just after it: the music paused for a
+            # notification would restart under the ringtone, or before
+            # the headset is back in music mode.
+            with CALLS_LOCK:
+                calling = bool(CALLS)
+            if BUTTON and not SUMMARY_BUSY[0] and not calling and \
+                    time.time() - LAST_CALL_END[0] > 3:
+                try:
+                    BUTTON.set_active(False)
+                except Exception as exc:
+                    log("reprise de la musique impossible :", exc)
+            return
+        prio, _seq, text, lang, props_key, tag, force, voice, done = item
+        try:
+            if self.speak(prio, text, lang, props_key, tag, force,
+                          voice) and done:
+                done()
+        except Exception as exc:
+            self.last_error = str(exc)
+            log("échec de la lecture :", exc)
 
     def render(self, text, lang, want=None, cache=False, path=None):
         """Fabrique le fichier WAV d'un texte et renvoie (chemin, voix).
@@ -1990,7 +2008,22 @@ def title_of(app, summary, body):
     return first_sentence(body) or app
 
 
+SEEN_LOCK = threading.Lock()
+
+
+def seen_snapshot():
+    """Copy of the apps list, safe to write while notifications arrive."""
+    with SEEN_LOCK:
+        return {k: dict(v) if isinstance(v, dict) else v
+                for k, v in SEEN.items()}
+
+
 def remember_app(app, sample, hints):
+    with SEEN_LOCK:
+        _remember_app(app, sample, hints)
+
+
+def _remember_app(app, sample, hints):
     s = SEEN.get(app, {"count": 0})
     s["count"] = s.get("count", 0) + 1
     s["last"] = int(time.time())
@@ -2010,19 +2043,22 @@ def player_status(name):
     return str(st[0]) if st else ""
 
 
-def mute_media_streams():
+def mute_media_streams(muted=None):
     """Rend muets les flux audio de musique qui jouent encore (ceux qu'on
-    n'a pas pu mettre en pause). Renvoie leurs numéros."""
+    n'a pas pu mettre en pause). Renvoie leurs numéros.
+
+    muted: list the numbers are added to as they go, so that a failure
+    halfway never loses track of a stream already muted."""
+    muted = [] if muted is None else muted
     if not shutil.which("pactl"):
-        return []
+        return muted
     env = dict(os.environ, LC_ALL="C", LANG="C")
     try:
         out = subprocess.run(["pactl", "list", "sink-inputs"],
                              capture_output=True, text=True, timeout=4,
                              env=env).stdout
     except Exception:
-        return []
-    muted = []
+        return muted
     for block in re.split(r"\n(?=Sink Input #)", out):
         m = re.match(r"Sink Input #(\d+)", block.strip())
         if not m:
@@ -2035,18 +2071,25 @@ def mute_media_streams():
                 role in ("phone", "ringtone", "alarm", "notification",
                          "event", "voiceui", "feedback", "systemsound"):
             continue
-        if subprocess.run(["pactl", "set-sink-input-mute", m.group(1), "1"],
-                          timeout=4, env=env).returncode == 0:
-            muted.append(m.group(1))
+        try:
+            if subprocess.run(["pactl", "set-sink-input-mute", m.group(1),
+                               "1"], timeout=4, env=env).returncode == 0:
+                muted.append(m.group(1))
+        except Exception as exc:
+            dbg("flux %s non rendu muet : %s" % (m.group(1), exc))
     if muted:
         log("flux audio rendus muets pendant la lecture :", muted)
     return muted
 
 
-def unmute_streams(ids):
+def unmute_streams(ids, timeout=4):
     for i in ids:
-        subprocess.run(["pactl", "set-sink-input-mute", i, "0"], timeout=4,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            subprocess.run(["pactl", "set-sink-input-mute", i, "0"],
+                           timeout=timeout, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            log("flux %s : son non rendu : %s" % (i, exc))
 
 
 def on_player_command(head):
@@ -3658,9 +3701,22 @@ def main():
     BUTTON.start()
 
     def stop(*_):
-        pool.stop()
-        if SEEN_DIRTY[0]:
-            write_json(SEEN_FILE, SEEN)
+        """Stopping (update, restart, switch off) while speaking: give the
+        sound back to the muted streams and restart the paused players.
+        No lock is taken here: the main thread may hold one."""
+        try:
+            if BUTTON:
+                unmute_streams(list(BUTTON.muted), timeout=1)
+                for name in list(BUTTON.paused):
+                    dbus_send("session", name, MPRIS_PATH,
+                              "org.mpris.MediaPlayer2.Player.Play",
+                              timeout=1)
+            for ent in list(pool.procs.values()):
+                ent[0].kill()
+            if SEEN_DIRTY[0]:
+                write_json(SEEN_FILE, dict(SEEN))
+        except BaseException:
+            pass
         os._exit(0)
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -3683,51 +3739,77 @@ def main():
     last_status = last_seen = last_clean = 0
     while True:
         time.sleep(0.5)
-        now = time.time()
-        if cfg_w.changed():
-            CFG = cfg_w.load()
-            dbg("réglages relus")
-        if st_w.changed():
-            STATE = st_w.load()
-            dbg("état relu :", STATE)
-        with CALLS_LOCK:
-            for c in CALLS.values():
-                c.pop("pending", None)
-        cc = CFG.get("calls", {})
-        first = float(cc.get("first_delay", 1.5))
-        interval = max(2.0, float(cc.get("interval", 6)))
-        repeat = max(1, int(cc.get("repeat", 3)))
-        with CALLS_LOCK:
-            due = [p for p, c in CALLS.items()
-                   if c["state"] in ("incoming", "waiting")
-                   and c.get("sched", 0) < repeat
-                   and now >= c["since"] + first + c.get("sched", 0) *
-                   interval]
-            for p in due:
-                CALLS[p]["sched"] = CALLS[p].get("sched", 0) + 1
+        # One bad setting must not stop the service: the error is logged
+        # and the next round tried.
+        try:
+            last_status, last_seen, last_clean = main_round(
+                cfg_w, st_w, pool, warm, last_status, last_seen, last_clean)
+        except Exception as exc:
+            log("boucle principale :", exc)
+            time.sleep(5)
+
+
+def number(value, default):
+    """A setting read as a number, or its default if it is not one."""
+    try:
+        v = float(value)
+        return v if v == v else default      # NaN
+    except (TypeError, ValueError):
+        return default
+
+
+def main_round(cfg_w, st_w, pool, warm, last_status, last_seen,
+               last_clean):
+    """One round of the main loop: settings, call announcements, status,
+    apps list, cleaning."""
+    global CFG, STATE
+    now = time.time()
+    if cfg_w.changed():
+        CFG = cfg_w.load()
+        dbg("réglages relus")
+    if st_w.changed():
+        STATE = st_w.load()
+        dbg("état relu :", STATE)
+    with CALLS_LOCK:
+        for c in CALLS.values():
+            c.pop("pending", None)
+    cc = CFG.get("calls", {})
+    cc = cc if isinstance(cc, dict) else {}
+    first = number(cc.get("first_delay"), 0.0)
+    interval = max(2.0, number(cc.get("interval"), 6.0))
+    repeat = max(1, int(number(cc.get("repeat"), 3)))
+    with CALLS_LOCK:
+        due = [p for p, c in CALLS.items()
+               if c["state"] in ("incoming", "waiting")
+               and c.get("sched", 0) < repeat
+               and now >= c["since"] + first + c.get("sched", 0) *
+               interval]
         for p in due:
-            threading.Thread(target=announce_call, args=(p,),
-                             daemon=True).start()
-        if now - last_status > 5:
-            write_status(pool)
-            last_status = now
-        if SEEN_DIRTY[0] and now - last_seen > 10:
-            SEEN_DIRTY[0] = False
-            try:
-                write_json(SEEN_FILE, SEEN)
-            except Exception as exc:
-                log("liste des applications non écrite :", exc)
-            last_seen = now
-        if now - last_clean > 30:
-            # La voix de la langue principale reste chargée : une annonce
-            # d'appel n'attend pas le chargement du modèle.
-            pool.cleanup(keep=choose_voice(CFG.get("language", "fr")))
-            # ... and is started again if it stopped (new voice or speed,
-            # crash).
-            if not CALLS:
-                threading.Thread(target=warm, daemon=True).start()
-            clean_cache()
-            last_clean = now
+            CALLS[p]["sched"] = CALLS[p].get("sched", 0) + 1
+    for p in due:
+        threading.Thread(target=announce_call, args=(p,),
+                         daemon=True).start()
+    if now - last_status > 5:
+        write_status(pool)
+        last_status = now
+    if SEEN_DIRTY[0] and now - last_seen > 10:
+        SEEN_DIRTY[0] = False
+        try:
+            write_json(SEEN_FILE, seen_snapshot())
+        except Exception as exc:
+            log("liste des applications non écrite :", exc)
+        last_seen = now
+    if now - last_clean > 30:
+        # La voix de la langue principale reste chargée : une annonce
+        # d'appel n'attend pas le chargement du modèle.
+        pool.cleanup(keep=choose_voice(CFG.get("language", "fr")))
+        # ... and is started again if it stopped (new voice or speed,
+        # crash).
+        if not CALLS:
+            threading.Thread(target=warm, daemon=True).start()
+        clean_cache()
+        last_clean = now
+    return last_status, last_seen, last_clean
 
 
 if __name__ == "__main__":

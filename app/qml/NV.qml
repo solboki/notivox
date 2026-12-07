@@ -22,6 +22,9 @@ Item {
     property real now: 0
     property bool ready: false
 
+    // Result of a weather town search (notivox_ui.search_places_async).
+    signal placesFound(string query, var list)
+
     readonly property bool french: Qt.locale().name.indexOf("fr") === 0
     function t(fr, en) { return french ? fr : en }
 
@@ -126,6 +129,7 @@ Item {
         id: py
         Component.onCompleted: {
             addImportPath(Qt.resolvedUrl("py"))
+            setHandler("places", function(query, list) { app.placesFound(query, list) })
             setHandler("download", function(key, fraction, error) {
                 var d = app.downloads
                 if (fraction < 0) {
