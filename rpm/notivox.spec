@@ -1,5 +1,5 @@
 Name:       notivox
-Version:    2.1.0
+Version:    2.2.0
 # make-dist.sh replaces the Release of test builds (0.ci<run number>).
 Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
@@ -148,6 +148,12 @@ fi
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Thu Dec 10 2026 Boris Solodki <solboki@solodki.fr> - 2.2.0-1
+- The voice follows the phone's media volume (the volume keys), with a
+  slider for its level relative to music; a fixed level remains possible.
+- On a first start, the announcement language is the phone's language
+  instead of French.
+
 * Mon Dec 07 2026 Boris Solodki <solboki@solodki.fr> - 2.1.0-1
 - Uninstall from the settings page (Advanced options), with the choice to
   keep the voices and settings; uninstalling also erases Notivox's files in

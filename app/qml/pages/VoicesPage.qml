@@ -77,7 +77,26 @@ Page {
                 valueText: Math.round(value * 100) + " %"
                 onReleased: NV.setCfg(["speed"], Math.round(value * 100) / 100)
             }
+            TextSwitch {
+                id: followSwitch
+                text: NV.t("Suivre le volume du téléphone", "Follow the phone's volume")
+                description: NV.t("La voix suit les touches de volume, comme la musique. Sinon, elle garde un niveau fixe.",
+                                   "The voice follows the volume keys, as music does. Otherwise it keeps a fixed level.")
+                checked: NV.get(["volume_follow"], true)
+                automaticCheck: false
+                onClicked: NV.setCfg(["volume_follow"], !checked)
+            }
             Slider {
+                visible: followSwitch.checked
+                width: parent.width
+                label: NV.t("Volume de la voix par rapport à la musique", "Voice volume, relative to music")
+                minimumValue: 20; maximumValue: 400; stepSize: 10
+                value: NV.get(["volume_rel"], 100)
+                valueText: value + " %"
+                onReleased: NV.setCfg(["volume_rel"], value)
+            }
+            Slider {
+                visible: !followSwitch.checked
                 width: parent.width
                 label: NV.t("Volume de la voix", "Voice volume")
                 minimumValue: 20; maximumValue: 150; stepSize: 5

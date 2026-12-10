@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -64,9 +64,29 @@ OFONO_BUS = os.environ.get("NOTIVOX_OFONO_BUS", "system")
 
 CONTROL_IFACE = "org.notivox.Control"
 
+
+def system_language():
+    """Two-letter language of the phone, for a first start: from the
+    service's environment, else from Sailfish's locale file."""
+    for value in (os.environ.get("LC_ALL"), os.environ.get("LC_MESSAGES"),
+                  os.environ.get("LANG")):
+        if value and value[:2].isalpha() and value[:1] != "C":
+            return value[:2].lower()
+    try:
+        with open("/var/lib/environment/nemo/locale.conf") as f:
+            for line in f:
+                k, _, v = line.strip().partition("=")
+                v = v.strip("\"'")
+                if k == "LANG" and v[:2].isalpha() and v[:1] != "C":
+                    return v[:2].lower()
+    except OSError:
+        pass
+    return "en"
+
 DEFAULT_CONFIG = {
     # Langue des phrases d'annonce (« Appel de… ») et langue par défaut
-    "language": "fr",
+    # (the phone's language until the user picks one)
+    "language": system_language(),
     # Voix Piper préférée pour chaque langue (code court -> clé de voix)
     "voices": {},
     # Détecter la langue de chaque texte pour choisir la voix
@@ -75,6 +95,11 @@ DEFAULT_CONFIG = {
     "espeak_fallback": True,
     "speed": 1.0,          # 1.0 = vitesse normale de la voix
     "volume": 100,         # en pour cent, 150 au maximum
+    # Follow the phone's media volume (the volume keys), as music does.
+    # "volume_rel" is then the level of the voice relative to the music, in
+    # percent; "volume" above is only used when this is off.
+    "volume_follow": True,
+    "volume_rel": 100,
     # Lire seulement si des écouteurs (Bluetooth ou filaires) sont actifs
     "require_headphones": True,
     # Si la sortie ne peut pas être déterminée : lire quand même ?
@@ -1553,12 +1578,125 @@ def parse_props(s):
     return out
 
 
-def player_command(path, props, device=None):
+# Sailfish applies the volume keys to the streams of its media role only,
+# through this stream-restore entry. A stream with another role, like ours,
+# plays at full scale: tens of decibels above the music in a headset.
+MEDIA_VOLUME_ENTRY = "sink-input-by-media-role:x-maemo"
+PA_VOLUME_NORM = 65536
+# Quietest level of the voice when it follows the media volume, so that a
+# muted music volume does not silence the caller's name (linear, -50 dB).
+FOLLOW_FLOOR = 10 ** (-50 / 20.0)
+
+
+def follows_media():
+    """True when the player can be given the phone's media volume."""
+    return bool(CFG.get("volume_follow", True)) and \
+        not os.environ.get("NOTIVOX_PLAYER") and bool(shutil.which("paplay"))
+
+
+def media_volume():
+    """The phone's current media volume as a linear factor (0.0 to 1.0),
+    read from PulseAudio's own D-Bus socket, or None if it is unknown."""
+    sock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
+                        "/run/user/%d" % os.getuid(), "pulse", "dbus-socket")
+    base = ["dbus-send", "--peer=unix:path=" + sock, "--print-reply=literal",
+            "--reply-timeout=1000"]
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(
+            base + ["/org/pulseaudio/stream_restore1",
+                    "org.PulseAudio.Ext.StreamRestore1.GetEntryByName",
+                    "string:" + MEDIA_VOLUME_ENTRY],
+            env=env, capture_output=True, text=True, timeout=3).stdout
+        entry = out.strip()
+        if not entry.startswith("/"):
+            return None
+        out = subprocess.run(
+            base + [entry, "org.freedesktop.DBus.Properties.Get",
+                    "string:org.PulseAudio.Ext.StreamRestore1.RestoreEntry",
+                    "string:Volume"],
+            env=env, capture_output=True, text=True, timeout=3).stdout
+        # Pairs (channel position, volume): keep the volumes.
+        vols = [int(v) for v in re.findall(r"uint32 (\d+)", out)][1::2]
+        if not vols:
+            return None
+        # PulseAudio volumes are on a cubic scale.
+        return min(1.0, (max(vols) / float(PA_VOLUME_NORM)) ** 3)
+    except Exception as exc:
+        dbg("volume du téléphone illisible :", exc)
+        return None
+
+
+def route_media_volume(mode):
+    """Media volume Sailfish remembers for one kind of output ("bta2dp" for
+    a Bluetooth headset), as a linear factor, or None. While the phone
+    rings, the current media volume is the loudspeaker's: the headset's own
+    is only in PulseAudio's route volume file, a sequence of
+    (length, key, length, value) records."""
+    import glob
+    want = (MEDIA_VOLUME_ENTRY + ":" + mode).encode()
+    base = os.path.join(os.environ.get("XDG_CONFIG_HOME") or
+                        os.path.join(HOME, ".config"), "pulse")
+    for path in glob.glob(os.path.join(base,
+                                       "*-x-maemo-route-volumes.simple")):
+        try:
+            with open(path, "rb") as f:
+                data = f.read(1 << 20)
+            pos = 0
+            while pos + 4 <= len(data):
+                klen = struct.unpack_from("<I", data, pos)[0]
+                key = data[pos + 4:pos + 4 + klen]
+                pos += 4 + klen
+                if pos + 4 > len(data):
+                    break
+                vlen = struct.unpack_from("<I", data, pos)[0]
+                val = data[pos + 4:pos + 4 + vlen]
+                pos += 4 + vlen
+                # Value: version (4), then a pa_cvolume (channel count,
+                # padding, 32 volumes).
+                if key != want or len(val) != 136 or \
+                        struct.unpack_from("<I", val, 0)[0] != 4:
+                    continue
+                n = val[4]
+                if not 1 <= n <= 32:
+                    continue
+                vols = struct.unpack_from("<%dI" % n, val, 8)
+                if max(vols) > PA_VOLUME_NORM:
+                    continue
+                return (max(vols) / float(PA_VOLUME_NORM)) ** 3
+        except Exception as exc:
+            dbg("volumes par sortie illisibles :", exc)
+    return None
+
+
+def stream_volume(device=None, call=False):
+    """Volume to give the player (PulseAudio scale) when the voice follows
+    the phone's media volume, or None to leave the stream at full scale."""
+    if not follows_media():
+        return None
+    try:
+        rel = float(CFG.get("volume_rel", 100) or 100) / 100.0
+    except (TypeError, ValueError):
+        rel = 1.0
+    media = None
+    if call and device and device.startswith("bluez_"):
+        media = route_media_volume("bta2dp")
+    if media is None:
+        media = media_volume()
+    if media is None:
+        return None
+    lin = min(1.0, max(FOLLOW_FLOOR, media) * max(0.1, min(4.0, rel)))
+    return int(round(PA_VOLUME_NORM * lin ** (1.0 / 3)))
+
+
+def player_command(path, props, device=None, volume=None):
     if os.environ.get("NOTIVOX_PLAYER"):
         return [os.environ["NOTIVOX_PLAYER"], path] + \
             (["--device=" + device] if device else [])
     dev = ["--device=" + device] if device else []
     if shutil.which("paplay"):
+        if volume is not None:
+            dev = dev + ["--volume=%d" % volume]
         return ["paplay"] + dev + \
             ["--property=%s=%s" % kv for kv in props] + [path]
     if find_libpulse_simple():
@@ -1759,7 +1897,9 @@ class Speaker(threading.Thread):
             if not CFG.get("espeak_fallback"):
                 lang = CFG.get("language", "fr")
                 voice = choose_voice(lang)
-        volume = int(CFG.get("volume", 100))
+        # When the voice follows the phone's volume, the level is given to
+        # the player and the file stays at full scale.
+        volume = 100 if follows_media() else int(CFG.get("volume", 100))
         if cache:
             import hashlib
             key = hashlib.md5(("%s|%s|%s|%s|%s" % (
@@ -1824,11 +1964,15 @@ class Speaker(threading.Thread):
         props = parse_props(CFG.get("audio", {}).get(props_key, ""))
         props.append(("media.title", "Notivox"))
         kind, device = audio_route()
-        cmd = player_command(out, props, device)
+        volume = stream_volume(device, is_call)
+        cmd = player_command(out, props, device, volume)
         if not cmd:
             raise RuntimeError("aucun lecteur audio (paplay, gst-launch-1.0)")
-        dbg("lecture [%s/%s] vers %s : %s" % (lang, voice or "espeak",
-                                              device or "défaut", text[:80]))
+        dbg("lecture [%s/%s] vers %s%s : %s" % (
+            lang, voice or "espeak", device or "défaut",
+            "" if volume is None else
+            " (volume %d %%)" % round(volume * 100.0 / PA_VOLUME_NORM),
+            text[:80]))
         if tag and tag in CALLS:
             dbg("annonce lancée %.1f s après le début de la sonnerie" %
                 (time.time() - CALLS[tag]["since"]))
@@ -2604,6 +2748,14 @@ def ringtone_to(sink):
                            timeout=4, env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
         dbg("sonnerie %s envoyée au casque (code %d)" % (num, r.returncode))
+        # In the headset, the ringtone follows the phone's volume like the
+        # voice, instead of playing at full scale.
+        level = stream_volume(sink, call=True)
+        if r.returncode == 0 and level is not None:
+            percent = min(_vol, int(round(level * 100.0 / PA_VOLUME_NORM)))
+            if percent < _vol and _sink_input_volume(num, percent):
+                dbg("sonnerie %s baissée à %d %% dans le casque" %
+                    (num, percent))
 
 
 def duck_ringtone():
