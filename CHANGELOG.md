@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.0 (unreleased)
+## 2.2.0 (2026-12-10)
 
 - **The voice follows the phone's volume.** Sailfish applies the volume keys to music only: Notivox's voice played at full scale, which in a Bluetooth headset is 20 to 40 dB louder than music at a usual listening level, and the volume slider could not go low enough. The voice now gets the phone's media volume, like music, and the volume keys act on it. In Voices and languages, a slider sets the voice louder or quieter than music (20 to 400 %), and a switch brings back the previous fixed level.
 - During a call, the voice and the ringtone sent to the Bluetooth headset take the volume the phone remembers for that headset (while it rings, the current volume is the loudspeaker's). The ringtone in the headset no longer plays at full scale. The level is the one set before the call: while it rings, Sailfish gives the volume keys to the ringtone, not to the music.
