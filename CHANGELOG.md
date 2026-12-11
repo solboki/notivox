@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.1 (2026-12-11)
+
+- Fixed: some voices produced no sound ("Piper n'a pas produit de son" in the log), for example the German voice Thorsten (medium). Their configuration lists diphthongs among the phonemes, which the Piper program shipped with Notivox refuses. Notivox now gives it a corrected copy of the configuration.
+- Verbose log: half a second into a call announcement, the state of the audio streams is written down (output, volume, muted or held back), to understand an announcement that was played but not heard.
+
 ## 2.2.0 (2026-12-10)
 
 - **The voice follows the phone's volume.** Sailfish applies the volume keys to music only: Notivox's voice played at full scale, which in a Bluetooth headset is 20 to 40 dB louder than music at a usual listening level, and the volume slider could not go low enough. The voice now gets the phone's media volume, like music, and the volume keys act on it. In Voices and languages, a slider sets the voice louder or quieter than music (20 to 400 %), and a switch brings back the previous fixed level.
