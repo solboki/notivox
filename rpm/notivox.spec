@@ -1,5 +1,5 @@
 Name:       notivox
-Version:    2.2.1
+Version:    2.2.2
 # make-dist.sh replaces the Release of test builds (0.ci<run number>).
 Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
@@ -148,6 +148,11 @@ fi
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Fri Dec 11 2026 Boris Solodki <solboki@solodki.fr> - 2.2.2-1
+- Call announcement to a Bluetooth headset: the audio policy moved it to
+  the loudspeaker and muted it while the phone rang; it is now kept in
+  the headset.
+
 * Fri Dec 11 2026 Boris Solodki <solboki@solodki.fr> - 2.2.1-1
 - Voices whose configuration lists diphthongs (German Thorsten medium, for
   example) produced no sound.
