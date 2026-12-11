@@ -2744,7 +2744,10 @@ def announce_call(path):
     if cc.get("ringtone_in_headset", True):
         kind, sink = audio_route()
         if kind == "bluetooth" and sink:
-            ringtone_to(sink)
+            moved = set()
+            ringtone_to(sink, moved)
+            threading.Thread(target=ringtone_follow,
+                             args=(sink, path, moved), daemon=True).start()
     SPEAKER.say(text, lang=lang, prio=1, props_key="call_props", tag=path)
 
 
@@ -2784,16 +2787,21 @@ def bluetooth_sink_numbers():
             if "\tbluez_sink." in line}
 
 
-def ringtone_to(sink):
+def ringtone_to(sink, moved=None):
     """Moves the ringtone to the headset that was woken for the
     announcement: during the ringing, Sailfish only plays it on the
-    loudspeaker."""
+    loudspeaker. Returns True once a ringtone stream is in the headset."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
+    moved = set() if moved is None else moved
     for num, _sink, _vol in ringtone_inputs():
+        if num in moved:
+            continue
         r = subprocess.run(["pactl", "move-sink-input", num, sink],
                            timeout=4, env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
         dbg("sonnerie %s envoyée au casque (code %d)" % (num, r.returncode))
+        if r.returncode == 0:
+            moved.add(num)
         # In the headset, the ringtone follows the phone's volume like the
         # voice, instead of playing at full scale.
         level = stream_volume(sink, call=True)
@@ -2802,6 +2810,24 @@ def ringtone_to(sink):
             if percent < _vol and _sink_input_volume(num, percent):
                 dbg("sonnerie %s baissée à %d %% dans le casque" %
                     (num, percent))
+    return bool(moved)
+
+
+def ringtone_follow(sink, path, moved):
+    """Waking the headset can make the phone restart its ringtone: the
+    stream that was moved is gone and the new one plays on the loudspeaker
+    until the next announcement. Keeps looking for a few seconds."""
+    end = time.time() + 4
+    try:
+        while time.time() < end:
+            with CALLS_LOCK:
+                if CALLS.get(path, {}).get("state") not in (
+                        "incoming", "waiting"):
+                    return
+            time.sleep(0.3)
+            ringtone_to(sink, moved)
+    except Exception as exc:
+        dbg("suivi de la sonnerie interrompu :", exc)
 
 
 # Whether the audio policy diverts call announcements on this phone:
