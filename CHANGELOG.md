@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.3
+
+- Once the call is answered or over, Notivox leaves the audio routing to the phone: it no longer starts an announcement for a call that has just stopped ringing, and stops moving the announcement and the ringtone to the headset.
+- Fixed: music was sometimes not restarted after a call. Notivox asked the players too late, when the phone had already paused them. It now follows their state changes, and restarts a player that stopped playing in the seconds before the call.
+
 ## 2.2.2 (2026-12-11)
 
 - Fixed: with a Bluetooth headset, the caller's name was played but not heard. While the phone rings, Sailfish routes media to the loudspeaker, and its audio policy moved the announcement there and muted it, although Notivox had sent it to the headset. Notivox now watches its announcement during the ringing, puts it back in the headset and unmutes it. On a phone where this happens, the announcement starts with half a second of silence so that the beginning of the name is not lost.

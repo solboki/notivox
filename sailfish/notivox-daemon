@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -2011,6 +2011,9 @@ class Speaker(threading.Thread):
                 (time.time() - CALLS[tag]["since"]))
         if BUTTON and not is_call and CFG.get("headset_button", True):
             BUTTON.set_active(True)
+        if is_call and tag and not call_ringing(tag):
+            dbg("annonce abandonnée : l'appel ne sonne plus")
+            return False
         ducked = duck_ringtone() if is_call else []
         guard = is_call and bool(device) and device.startswith("bluez_")
         if guard and DIVERTED[0] is not False:
@@ -2022,7 +2025,7 @@ class Speaker(threading.Thread):
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
         if guard:
-            threading.Thread(target=keep_on_device, args=(p, device),
+            threading.Thread(target=keep_on_device, args=(p, device, tag),
                              daemon=True).start()
         if is_call and (CFG.get("debug") or
                         os.environ.get("NOTIVOX_DEBUG") == "1"):
@@ -2320,9 +2323,22 @@ def on_player_command(head):
     threading.Thread(target=settle, daemon=True).start()
 
 
+# Bus name of a player -> (state, previous state, time of the change).
+PLAYER_CHANGES = {}
+
+
 def on_session_message(head, vals):
     if head.get("interface") == CONTROL_IFACE:
         on_control(head.get("member", ""), vals)
+        return
+    if head.get("interface") == "org.freedesktop.DBus.Properties":
+        changed = vals[1] if len(vals) > 1 and isinstance(vals[1], dict) \
+            else {}
+        if head.get("path") == MPRIS_PATH and "PlaybackStatus" in changed:
+            sender = head.get("sender", "")
+            before = PLAYER_CHANGES.get(sender, ("",))[0]
+            PLAYER_CHANGES[sender] = (str(changed["PlaybackStatus"]), before,
+                                      time.time())
         return
     if head.get("interface") == "org.mpris.MediaPlayer2.Player":
         if "method call" in head.get("kind", ""):
@@ -2820,11 +2836,9 @@ def ringtone_follow(sink, path, moved):
     end = time.time() + 4
     try:
         while time.time() < end:
-            with CALLS_LOCK:
-                if CALLS.get(path, {}).get("state") not in (
-                        "incoming", "waiting"):
-                    return
             time.sleep(0.3)
+            if not call_ringing(path):
+                return
             ringtone_to(sink, moved)
     except Exception as exc:
         dbg("suivi de la sonnerie interrompu :", exc)
@@ -2855,11 +2869,18 @@ def padded_copy(path):
         return None
 
 
-def keep_on_device(player, sink):
+def call_ringing(path):
+    with CALLS_LOCK:
+        return CALLS.get(path, {}).get("state") in ("incoming", "waiting")
+
+
+def keep_on_device(player, sink, path=None):
     """Keeps a call announcement in the headset. While the phone rings,
     Sailfish's audio policy routes media to the loudspeaker: it moves the
     announcement there and mutes it, although it was sent to the headset.
-    Puts it back and unmutes it, for as long as it plays."""
+    Puts it back and unmutes it, for as long as it plays and the phone
+    rings: once the call is answered or over, the routing is left to the
+    phone."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
 
     def pactl(*args):
@@ -2869,6 +2890,8 @@ def keep_on_device(player, sink):
     seen = fixed = False
     try:
         while player.poll() is None:
+            if path and not call_ringing(path):
+                return
             target = None
             for line in pactl("list", "short", "sinks").stdout.splitlines():
                 f = line.split("\t")
@@ -2985,8 +3008,15 @@ def remember_call_players():
     if not CFG.get("calls", {}).get("resume_music", True) or not BUTTON:
         return
     try:
-        playing = [n for n, (_u, st) in BUTTON.player_states().items()
-                   if st == "Playing"]
+        # Sailfish may already have paused a player by the time it is
+        # asked: one that stopped playing in the last seconds counts too.
+        now = time.time()
+        playing = []
+        for n, (u, st) in BUTTON.player_states().items():
+            state, before, when = PLAYER_CHANGES.get(u, ("", "", 0))
+            if st == "Playing" or (before == "Playing" and
+                                   state != "Playing" and now - when < 4):
+                playing.append(n)
     except Exception as exc:
         dbg("lecteurs illisibles :", exc)
         return
@@ -4089,7 +4119,9 @@ def main():
         ["type='method_call',interface='org.freedesktop.Notifications',"
          "member='Notify'",
          "type='signal',interface='%s'" % CONTROL_IFACE,
-         "type='method_call',interface='org.mpris.MediaPlayer2.Player'"],
+         "type='method_call',interface='org.mpris.MediaPlayer2.Player'",
+         "type='signal',interface='org.freedesktop.DBus.Properties',"
+         "member='PropertiesChanged',path='%s'" % MPRIS_PATH],
         on_session_message, "notifications")).start()
     threading.Thread(target=monitor, daemon=True, args=(
         OFONO_BUS,
