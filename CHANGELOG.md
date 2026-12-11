@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.1 (unreleased)
+## 2.2.1 (2026-12-11)
 
 - Fixed: some voices produced no sound ("Piper n'a pas produit de son" in the log), for example the German voice Thorsten (medium). Their configuration lists diphthongs among the phonemes, which the Piper program shipped with Notivox refuses. Notivox now gives it a corrected copy of the configuration.
 - Verbose log: half a second into a call announcement, the state of the audio streams is written down (output, volume, muted or held back), to understand an announcement that was played but not heard.
