@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.2.2 (2026-12-11)
+
+- Fixed: with a Bluetooth headset, the caller's name was played but not heard. While the phone rings, Sailfish routes media to the loudspeaker, and its audio policy moved the announcement there and muted it, although Notivox had sent it to the headset. Notivox now watches its announcement during the ringing, puts it back in the headset and unmutes it. On a phone where this happens, the announcement starts with half a second of silence so that the beginning of the name is not lost.
+- Fixed: the ringtone could take until the second announcement to reach the Bluetooth headset. Waking the headset can make the phone restart its ringtone, and the new one stayed on the loudspeaker. Notivox now keeps looking for it for a few seconds.
+
 ## 2.2.1 (2026-12-11)
 
 - Fixed: some voices produced no sound ("Piper n'a pas produit de son" in the log), for example the German voice Thorsten (medium). Their configuration lists diphthongs among the phonemes, which the Piper program shipped with Notivox refuses. Notivox now gives it a corrected copy of the configuration.

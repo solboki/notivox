@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.2.1"
+VERSION = "2.2.2"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -2012,8 +2012,18 @@ class Speaker(threading.Thread):
         if BUTTON and not is_call and CFG.get("headset_button", True):
             BUTTON.set_active(True)
         ducked = duck_ringtone() if is_call else []
+        guard = is_call and bool(device) and device.startswith("bluez_")
+        if guard and DIVERTED[0] is not False:
+            # The first moments of a diverted stream are lost: start with
+            # a short silence instead of the caller's name.
+            padded = padded_copy(out)
+            if padded:
+                cmd = player_command(padded, props, device, volume)
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
+        if guard:
+            threading.Thread(target=keep_on_device, args=(p, device),
+                             daemon=True).start()
         if is_call and (CFG.get("debug") or
                         os.environ.get("NOTIVOX_DEBUG") == "1"):
             threading.Thread(target=log_audio_state, daemon=True).start()
@@ -2734,7 +2744,10 @@ def announce_call(path):
     if cc.get("ringtone_in_headset", True):
         kind, sink = audio_route()
         if kind == "bluetooth" and sink:
-            ringtone_to(sink)
+            moved = set()
+            ringtone_to(sink, moved)
+            threading.Thread(target=ringtone_follow,
+                             args=(sink, path, moved), daemon=True).start()
     SPEAKER.say(text, lang=lang, prio=1, props_key="call_props", tag=path)
 
 
@@ -2774,16 +2787,21 @@ def bluetooth_sink_numbers():
             if "\tbluez_sink." in line}
 
 
-def ringtone_to(sink):
+def ringtone_to(sink, moved=None):
     """Moves the ringtone to the headset that was woken for the
     announcement: during the ringing, Sailfish only plays it on the
-    loudspeaker."""
+    loudspeaker. Returns True once a ringtone stream is in the headset."""
     env = dict(os.environ, LC_ALL="C", LANG="C")
+    moved = set() if moved is None else moved
     for num, _sink, _vol in ringtone_inputs():
+        if num in moved:
+            continue
         r = subprocess.run(["pactl", "move-sink-input", num, sink],
                            timeout=4, env=env, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL)
         dbg("sonnerie %s envoyée au casque (code %d)" % (num, r.returncode))
+        if r.returncode == 0:
+            moved.add(num)
         # In the headset, the ringtone follows the phone's volume like the
         # voice, instead of playing at full scale.
         level = stream_volume(sink, call=True)
@@ -2792,6 +2810,99 @@ def ringtone_to(sink):
             if percent < _vol and _sink_input_volume(num, percent):
                 dbg("sonnerie %s baissée à %d %% dans le casque" %
                     (num, percent))
+    return bool(moved)
+
+
+def ringtone_follow(sink, path, moved):
+    """Waking the headset can make the phone restart its ringtone: the
+    stream that was moved is gone and the new one plays on the loudspeaker
+    until the next announcement. Keeps looking for a few seconds."""
+    end = time.time() + 4
+    try:
+        while time.time() < end:
+            with CALLS_LOCK:
+                if CALLS.get(path, {}).get("state") not in (
+                        "incoming", "waiting"):
+                    return
+            time.sleep(0.3)
+            ringtone_to(sink, moved)
+    except Exception as exc:
+        dbg("suivi de la sonnerie interrompu :", exc)
+
+
+# Whether the audio policy diverts call announcements on this phone:
+# None while unknown, then True or False.
+DIVERTED = [None]
+LEAD_SILENCE = 0.5
+
+
+def padded_copy(path):
+    """Copy of a sound file starting with half a second of silence."""
+    import wave
+    target = os.path.join(CACHE_DIR, "call-padded.wav")
+    try:
+        with wave.open(path, "rb") as src:
+            params = src.getparams()
+            frames = src.readframes(src.getnframes())
+        with wave.open(target, "wb") as dst:
+            dst.setparams(params)
+            dst.writeframes(b"\0" * (int(params.framerate * LEAD_SILENCE) *
+                                     params.sampwidth * params.nchannels))
+            dst.writeframes(frames)
+        return target
+    except Exception as exc:
+        dbg("silence de tête non ajouté :", exc)
+        return None
+
+
+def keep_on_device(player, sink):
+    """Keeps a call announcement in the headset. While the phone rings,
+    Sailfish's audio policy routes media to the loudspeaker: it moves the
+    announcement there and mutes it, although it was sent to the headset.
+    Puts it back and unmutes it, for as long as it plays."""
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+
+    def pactl(*args):
+        return subprocess.run(("pactl",) + args, capture_output=True,
+                              text=True, timeout=4, env=env)
+
+    seen = fixed = False
+    try:
+        while player.poll() is None:
+            target = None
+            for line in pactl("list", "short", "sinks").stdout.splitlines():
+                f = line.split("\t")
+                if len(f) > 1 and f[1] == sink:
+                    target = f[0]
+            if target is None:
+                return
+            out = pactl("list", "sink-inputs").stdout
+            for block in re.split(r"\n(?=Sink Input #)", out):
+                m = re.match(r"Sink Input #(\d+)", block.strip())
+                if not m or not (
+                        'application.process.id = "%d"' % player.pid in block
+                        or 'media.title = "Notivox"' in block):
+                    continue
+                seen = True
+                num = m.group(1)
+                on = re.search(r"^\s*Sink: (\d+)", block, re.M)
+                if on and on.group(1) != target:
+                    r = pactl("move-sink-input", num, sink)
+                    fixed = True
+                    dbg("annonce %s détournée vers la sortie %s, remise "
+                        "dans le casque (code %d)" %
+                        (num, on.group(1), r.returncode))
+                if re.search(r"^\s*Mute: yes", block, re.M):
+                    r = pactl("set-sink-input-mute", num, "0")
+                    fixed = True
+                    dbg("annonce %s rendue muette par le téléphone, son "
+                        "rétabli (code %d)" % (num, r.returncode))
+            time.sleep(0.1)
+    except Exception as exc:
+        dbg("surveillance de l'annonce interrompue :", exc)
+    finally:
+        if seen and (fixed or DIVERTED[0] is None):
+            DIVERTED[0] = fixed
 
 
 def log_audio_state():
