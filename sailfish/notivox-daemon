@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -1414,6 +1414,36 @@ def installed_voices():
     return out
 
 
+def voice_config(voice, model):
+    """Path of a corrected copy of the voice's configuration, or None when
+    the voice's own file can be used.
+
+    Recent voices list diphthongs ("aɪ") among their phonemes. The Piper
+    program shipped here only accepts single characters and stops on such
+    a file, although it never needs these entries: it sends the two
+    characters one after the other."""
+    src = model + ".json"
+    try:
+        with open(src, encoding="utf-8") as f:
+            conf = json.load(f)
+        ids = conf.get("phoneme_id_map")
+        if not isinstance(ids, dict) or all(len(k) == 1 for k in ids):
+            return None
+        out = os.path.join(CACHE_DIR, "voice-%s.json" % voice)
+        if os.path.exists(out) and \
+                os.stat(out).st_mtime >= os.stat(src).st_mtime:
+            return out
+        conf["phoneme_id_map"] = {k: v for k, v in ids.items()
+                                  if len(k) == 1}
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        write_json(out, conf)
+        dbg("configuration corrigée pour la voix", voice)
+        return out
+    except Exception as exc:
+        dbg("configuration de la voix %s illisible : %s" % (voice, exc))
+        return None
+
+
 def voice_lang(key):
     return key.split("_")[0].split("-")[0]
 
@@ -1454,6 +1484,9 @@ class PiperPool:
         cmd = [exe, "--model", model, "--json-input", "--quiet",
                "--espeak_data", os.path.join(PIPER_DIR, "espeak-ng-data"),
                "--length_scale", "%.3f" % (1.0 / max(0.4, speed))]
+        config = voice_config(voice, model)
+        if config:
+            cmd += ["--config", config]
         dbg("lancement de Piper :", voice)
         return subprocess.Popen(cmd, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE,
@@ -1981,6 +2014,9 @@ class Speaker(threading.Thread):
         ducked = duck_ringtone() if is_call else []
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
+        if is_call and (CFG.get("debug") or
+                        os.environ.get("NOTIVOX_DEBUG") == "1"):
+            threading.Thread(target=log_audio_state, daemon=True).start()
         self.current = (prio, p, tag)
         try:
             _, err = p.communicate(timeout=120)
@@ -2756,6 +2792,50 @@ def ringtone_to(sink):
             if percent < _vol and _sink_input_volume(num, percent):
                 dbg("sonnerie %s baissée à %d %% dans le casque" %
                     (num, percent))
+
+
+def log_audio_state():
+    """Verbose log: what PulseAudio is playing half a second into a call
+    announcement (streams, their output, volume, muted or held back), to
+    find out why an announcement that was played was not heard."""
+    time.sleep(0.5)
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        for name, active, _p in pactl_cards():
+            if name.startswith("bluez_card"):
+                dbg("état audio : %s en profil %s" % (name, active))
+        sinks = subprocess.run(["pactl", "list", "short", "sinks"],
+                               capture_output=True, text=True, timeout=4,
+                               env=env).stdout
+        for line in sinks.splitlines():
+            f = line.split("\t")
+            if len(f) >= 5:
+                dbg("état audio : sortie %s %s %s" % (f[0], f[1], f[4]))
+        out = subprocess.run(["pactl", "list", "sink-inputs"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+        for block in re.split(r"\n(?=Sink Input #)", out):
+            m = re.match(r"Sink Input #(\d+)", block.strip())
+            if not m:
+                continue
+
+            def field(rx):
+                r = re.search(rx, block, re.M)
+                return r.group(1) if r else "?"
+            # The application is enough to tell the streams apart: titles
+            # (what the user listens to) stay out of the log.
+            dbg("état audio : flux %s sortie %s volume %s %% retenu %s "
+                "muet %s rôle %s de %s%s" % (
+                    m.group(1), field(r"^\s*Sink: (\d+)"),
+                    field(r"^\s*Volume:.*?(\d+)%"),
+                    field(r"^\s*Corked: (\w+)"),
+                    field(r"^\s*Mute: (\w+)"),
+                    field(r'media\.role = "([^"]*)"'),
+                    field(r'application\.name = "([^"]*)"'),
+                    " (Notivox)" if 'media.title = "Notivox"' in block
+                    else ""))
+    except Exception as exc:
+        dbg("état audio illisible :", exc)
 
 
 def duck_ringtone():
