@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.2.3"
+VERSION = "2.2.4"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -687,7 +687,9 @@ class MiniBus:
     """Connexion minimale au bus de session : envoi et réception de
     messages, sans bibliothèque."""
 
-    def __init__(self, address=None):
+    def __init__(self, address=None, peer=False):
+        """peer: a direct connection to one program (PulseAudio's own
+        socket), without a bus to greet."""
         address = address or bus_address("session")
         path = abstract = None
         for part in address.split(";")[0].split(":", 1)[1].split(","):
@@ -707,6 +709,10 @@ class MiniBus:
         self.buf = b""
         self.lock = threading.Lock()
         self.pending = {}
+        self.unique = ""
+        if peer:
+            self.hello = 0
+            return
         self.hello = self.call("org.freedesktop.DBus",
                                "/org/freedesktop/DBus",
                                "org.freedesktop.DBus", "Hello", "", [],
@@ -1658,6 +1664,83 @@ def media_volume():
     except Exception as exc:
         dbg("volume du téléphone illisible :", exc)
         return None
+
+
+def pulse_call(path, iface, member, sig="", args=(), timeout=2.0):
+    """One method call on PulseAudio's own D-Bus socket. Returns the
+    reply's arguments; raises if PulseAudio refuses or does not answer."""
+    sock = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or
+                        "/run/user/%d" % os.getuid(), "pulse", "dbus-socket")
+    conn = MiniBus("unix:path=" + sock, peer=True)
+    try:
+        conn.sock.settimeout(timeout)
+        serial = conn.send(1, [(1, ("o", path)), (2, ("s", iface)),
+                               (3, ("s", member))], sig, args)
+        while True:
+            m = conn.receive()
+            if m is None:
+                raise ConnectionError("PulseAudio a fermé la connexion")
+            if m["type"] in (2, 3) and m.get(5) == serial:
+                if m["type"] == 3:
+                    raise RuntimeError("%s : %s" % (m.get(4, ""), m["args"]))
+                return m["args"]
+    finally:
+        try:
+            conn.sock.close()
+        except Exception:
+            pass
+
+
+# The phone's ringtone volume, as PulseAudio remembers it between calls.
+RINGTONE_ENTRY = "x-ringtone-volume"
+RESTORE_ENTRY_IFACE = "org.PulseAudio.Ext.StreamRestore1.RestoreEntry"
+RINGTONE_SAVED = [None]
+
+
+def ringtone_memory():
+    """(entry, [(channel, volume)]) of the remembered ringtone volume."""
+    entry = pulse_call("/org/pulseaudio/stream_restore1",
+                       "org.PulseAudio.Ext.StreamRestore1",
+                       "GetEntryByName", "s", [RINGTONE_ENTRY])[0]
+    pairs = pulse_call(entry, "org.freedesktop.DBus.Properties", "Get",
+                       "ss", [RESTORE_ENTRY_IFACE, "Volume"])[0]
+    return entry, [tuple(p) for p in pairs]
+
+
+def save_ringtone_memory():
+    """Before Notivox touches the ringtone of a call. PulseAudio remembers
+    every volume change made to the ringtone and starts the next one from
+    there: lowered in the headset and under the voice, it got quieter from
+    call to call, on the loudspeaker too."""
+    if RINGTONE_SAVED[0] is not None:
+        return
+    try:
+        RINGTONE_SAVED[0] = ringtone_memory()
+    except Exception as exc:
+        dbg("volume de sonnerie mémorisé illisible :", exc)
+
+
+def restore_ringtone_memory():
+    """After the last call: the remembered ringtone volume is put back as
+    it was before the call."""
+    saved, RINGTONE_SAVED[0] = RINGTONE_SAVED[0], None
+    if not saved:
+        return
+    entry, pairs = saved
+    try:
+        time.sleep(1.0)       # the ringtone stream is gone by then
+        with CALLS_LOCK:
+            if CALLS:         # a new call: its end will restore
+                RINGTONE_SAVED[0] = saved
+                return
+        if ringtone_memory()[1] == pairs:
+            return
+        pulse_call(entry, "org.freedesktop.DBus.Properties", "Set", "ssv",
+                   [RESTORE_ENTRY_IFACE, "Volume", ("a(uu)", pairs)])
+        dbg("volume de sonnerie mémorisé remis à %d %%" % round(
+            max(v for _c, v in pairs) * 100.0 / PA_VOLUME_NORM))
+    except Exception as exc:
+        dbg("volume de sonnerie mémorisé non rétabli :", exc)
 
 
 def route_media_volume(mode):
@@ -2765,6 +2848,7 @@ def announce_call(path):
     if cc.get("ringtone_in_headset", True):
         kind, sink = audio_route()
         if kind == "bluetooth" and sink:
+            save_ringtone_memory()
             moved = set()
             ringtone_to(sink, moved)
             threading.Thread(target=ringtone_follow,
@@ -3089,6 +3173,8 @@ def on_ofono_message(head, vals):
         SPEAKER.cancel(vals[0])
         if last:
             threading.Thread(target=resume_call_players,
+                             daemon=True).start()
+            threading.Thread(target=restore_ringtone_memory,
                              daemon=True).start()
         dbg("appel retiré", vals[0])
     elif member == "PropertyChanged" and len(vals) >= 2 and \
