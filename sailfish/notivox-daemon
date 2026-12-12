@@ -2733,6 +2733,11 @@ def announce_call(path):
     if not text:
         return
     forget_route()
+    # Switched off, paused or in quiet hours: the headset is left alone.
+    reason = blocked_reason(call=True, speaker_ok=True)
+    if reason:
+        dbg("appel non annoncé (%s)" % reason)
+        return
     # Casque Bluetooth éteint par la sonnerie : on le rallume, mais jamais
     # pendant une conversation déjà en cours (double appel).
     if cc.get("bt_wakeup", True) and not in_call():

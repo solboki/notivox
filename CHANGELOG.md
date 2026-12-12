@@ -4,6 +4,7 @@
 
 - Once the call is answered or over, Notivox leaves the audio routing to the phone: it no longer starts an announcement for a call that has just stopped ringing, and stops moving the announcement and the ringtone to the headset.
 - Fixed: music was sometimes not restarted after a call. Notivox asked the players too late, when the phone had already paused them. It now follows their state changes, and restarts a player that stopped playing in the seconds before the call.
+- Fixed: switched off, paused or during quiet hours, Notivox still woke the Bluetooth headset at each incoming call. It now leaves it alone.
 
 ## 2.2.2 (2026-12-11)
 
