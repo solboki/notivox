@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.4
+
+- Fixed: the ringtone got quieter from one call to the next, down to silence, on the loudspeaker too. Notivox lowers the ringtone it sends to the Bluetooth headset, and lowers it again while the voice speaks; the phone remembered these changes and started the next ringtone from there. Notivox now puts the phone's remembered ringtone volume back as it was once the call is over.
+
 ## 2.2.3 (2026-12-12)
 
 Many thanks to mafe65 on the Sailfish OS forum, and to his wife who made the test calls: their logs and their patient testing uncovered and helped fix a major bug. On a stock phone, the caller's name was never heard in a Bluetooth headset (see 2.2.2 below, which was withdrawn and is completed by this version).

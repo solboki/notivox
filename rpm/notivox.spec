@@ -1,5 +1,5 @@
 Name:       notivox
-Version:    2.2.3
+Version:    2.2.4
 # make-dist.sh replaces the Release of test builds (0.ci<run number>).
 Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
@@ -148,6 +148,9 @@ fi
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Sat Dec 12 2026 Boris Solodki <solboki@solodki.fr> - 2.2.4-1
+- The ringtone no longer gets quieter from one call to the next.
+
 * Fri Dec 11 2026 Boris Solodki <solboki@solodki.fr> - 2.2.3-1
 - The audio routing is left to the phone once the call no longer rings.
 - Music was sometimes not restarted after a call.
