@@ -1,6 +1,8 @@
 # Changelog
 
-## 2.2.3
+## 2.2.3 (2026-12-12)
+
+Many thanks to mafe65 on the Sailfish OS forum, and to his wife who made the test calls: their logs and their patient testing uncovered and helped fix a major bug. On a stock phone, the caller's name was never heard in a Bluetooth headset (see 2.2.2 below, which was withdrawn and is completed by this version).
 
 - Once the call is answered or over, Notivox leaves the audio routing to the phone: it no longer starts an announcement for a call that has just stopped ringing, and stops moving the announcement and the ringtone to the headset.
 - Fixed: music was sometimes not restarted after a call. Notivox asked the players too late, when the phone had already paused them. It now follows their state changes, and restarts a player that stopped playing in the seconds before the call.
