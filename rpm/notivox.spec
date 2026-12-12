@@ -1,5 +1,5 @@
 Name:       notivox
-Version:    2.2.2
+Version:    2.2.3
 # make-dist.sh replaces the Release of test builds (0.ci<run number>).
 Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
@@ -148,6 +148,10 @@ fi
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Fri Dec 11 2026 Boris Solodki <solboki@solodki.fr> - 2.2.3-1
+- The audio routing is left to the phone once the call no longer rings.
+- Music was sometimes not restarted after a call.
+
 * Fri Dec 11 2026 Boris Solodki <solboki@solodki.fr> - 2.2.2-1
 - Call announcement to a Bluetooth headset: the audio policy moved it to
   the loudspeaker and muted it while the phone rang; it is now kept in
