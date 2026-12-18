@@ -1,5 +1,5 @@
 Name:       notivox
-Version:    2.2.4
+Version:    2.2.5
 # make-dist.sh replaces the Release of test builds (0.ci<run number>).
 Release:    %{?release_override}%{!?release_override:1}
 Summary:    Reads notifications and incoming calls aloud in your headphones
@@ -148,6 +148,9 @@ fi
 %{_datadir}/translations/settings-notivox*.qm
 
 %changelog
+* Fri Dec 18 2026 Boris Solodki <solboki@solodki.fr> - 2.2.5-1
+- Incoming calls are announced in a wired (USB-C) headset.
+
 * Sat Dec 12 2026 Boris Solodki <solboki@solodki.fr> - 2.2.4-1
 - The ringtone no longer gets quieter from one call to the next.
 

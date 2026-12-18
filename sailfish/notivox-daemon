@@ -33,7 +33,7 @@ import time
 import wave
 from array import array
 
-VERSION = "2.2.4"
+VERSION = "2.2.5"
 
 HOME = os.path.expanduser("~")
 CONF_DIR = os.environ.get("NOTIVOX_CONF_DIR",
@@ -1142,6 +1142,121 @@ def wake_bt_headset():
     return False
 
 
+# (sink, port) while Notivox holds the main output on a wired headset
+# during the ringing of a call, else None.
+WIRED_FORCED = [None]
+WIRED_PORT_RE = re.compile(r"(wired|usb|lineout|line-out|dock)", re.I)
+
+
+def wired_headset_port():
+    """(sink, port, active port) of a wired or USB headset that is plugged
+    in, whether or not the sound goes to it, or None. While the phone
+    rings, Sailfish switches the main output to the loudspeaker: the
+    headset is then only known by its port still being available."""
+    if not shutil.which("pactl"):
+        return None
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "sinks"], capture_output=True,
+                             text=True, timeout=4, env=env).stdout
+    except Exception:
+        return None
+    for block in re.split(r"\n(?=Sink #)", out):
+        name = re.search(r"^\s*Name:\s*(\S+)", block, re.M)
+        active = re.search(r"^\s*Active Port:\s*(\S+)", block, re.M)
+        if not name or name.group(1).startswith("bluez_"):
+            continue
+        for port, rest in re.findall(r"^\s+(output-[\w-]+): (.*)$", block,
+                                     re.M):
+            if WIRED_PORT_RE.search(port) and "not available" not in rest \
+                    and re.search(r"\bavailable\b", rest):
+                return (name.group(1), port,
+                        active.group(1) if active else "")
+    return None
+
+
+def set_sink_port(sink, port):
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        return subprocess.run(["pactl", "set-sink-port", sink, port],
+                              timeout=4, env=env, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+    except Exception:
+        return -1
+
+
+def wake_wired_headset(path):
+    """While the phone rings, switches the main output back to the wired
+    headset, so that the announcement (and the ringtone, which plays on
+    the same output) is heard in it. Returns True once done."""
+    found = wired_headset_port()
+    if not found:
+        return False
+    sink, port, active = found
+    if active != port:
+        code = set_sink_port(sink, port)
+        dbg("casque filaire : sortie %s passée de %s à %s (code %d)" %
+            (sink, active or "?", port, code))
+        if code != 0:
+            return False
+    if WIRED_FORCED[0] is None:
+        WIRED_FORCED[0] = (sink, port)
+        threading.Thread(target=keep_wired_port, args=(sink, port, path),
+                         daemon=True).start()
+    forget_route()
+    return True
+
+
+def keep_wired_port(sink, port, path):
+    """The audio policy may switch the output back to the loudspeaker:
+    puts it back on the headset for as long as the phone rings. Once the
+    call is answered or over, the routing is left to the phone."""
+    again = 0
+    try:
+        while call_ringing(path):
+            time.sleep(0.2)
+            found = wired_headset_port()
+            if not found or found[1] != port:
+                dbg("casque filaire débranché pendant la sonnerie")
+                return
+            if found[2] != port and call_ringing(path):
+                again += 1
+                if again > 25:
+                    dbg("casque filaire : le téléphone reprend toujours la "
+                        "sortie, abandon")
+                    return
+                code = set_sink_port(sink, port)
+                dbg("casque filaire : sortie reprise par le téléphone (%s), "
+                    "remise sur %s (code %d)" % (found[2], port, code))
+    except Exception as exc:
+        dbg("surveillance du casque filaire interrompue :", exc)
+    finally:
+        WIRED_FORCED[0] = None
+        forget_route()
+        found = wired_headset_port()
+        dbg("casque filaire : fin de sonnerie, sortie sur %s" %
+            (found[2] if found else "?"))
+
+
+def wired_sink_numbers():
+    """Numbers of the outputs that play in the wired headset while it is
+    held, as a set: all the phone's own outputs share its port (the
+    ringtone plays on another one than the voice)."""
+    forced = WIRED_FORCED[0]
+    if not forced:
+        return set()
+    env = dict(os.environ, LC_ALL="C", LANG="C")
+    try:
+        out = subprocess.run(["pactl", "list", "short", "sinks"],
+                             capture_output=True, text=True, timeout=4,
+                             env=env).stdout
+    except Exception:
+        return set()
+    return {f[0] for f in (line.split("\t") for line in out.splitlines())
+            if len(f) > 1 and not f[1].startswith("bluez_")
+            and f[1] != "sink.null"}
+
+
 def forget_route():
     """Oublie la sortie mémorisée : au début d'une sonnerie, elle change."""
     global _output_cache
@@ -1797,6 +1912,9 @@ def stream_volume(device=None, call=False):
     media = None
     if call and device and device.startswith("bluez_"):
         media = route_media_volume("bta2dp")
+    elif call and WIRED_FORCED[0]:
+        media = route_media_volume(
+            "usbaudio" if "usb" in WIRED_FORCED[0][1] else "hp")
     if media is None:
         media = media_volume()
     if media is None:
@@ -2098,8 +2216,13 @@ class Speaker(threading.Thread):
             dbg("annonce abandonnée : l'appel ne sonne plus")
             return False
         ducked = duck_ringtone() if is_call else []
-        guard = is_call and bool(device) and device.startswith("bluez_")
-        if guard and DIVERTED[0] is not False:
+        guard = None
+        if is_call and device and device.startswith("bluez_"):
+            guard = "bluetooth"
+        elif is_call and device and WIRED_FORCED[0] and \
+                WIRED_FORCED[0][0] == device:
+            guard = "wired"
+        if guard and DIVERTED[guard] is not False:
             # The first moments of a diverted stream are lost: start with
             # a short silence instead of the caller's name.
             padded = padded_copy(out)
@@ -2108,7 +2231,8 @@ class Speaker(threading.Thread):
         p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, text=True)
         if guard:
-            threading.Thread(target=keep_on_device, args=(p, device, tag),
+            threading.Thread(target=keep_on_device,
+                             args=(p, device, tag, guard),
                              daemon=True).start()
         if is_call and (CFG.get("debug") or
                         os.environ.get("NOTIVOX_DEBUG") == "1"):
@@ -2841,6 +2965,25 @@ def announce_call(path):
             audio_output() == "speaker":
         if wake_bt_headset():
             dbg("casque Bluetooth rallumé pour l'annonce")
+    # Wired headset: the ringing switched the output to the loudspeaker.
+    if cc.get("wired_wakeup", True) and not in_call() and \
+            audio_output() in ("speaker", "wired"):
+        found = wired_headset_port()
+        if found:
+            # Early in the ringing, the phone may not have switched the
+            # output to the loudspeaker yet: an announcement started now
+            # would be caught by that switch. Wait for it.
+            with CALLS_LOCK:
+                age = time.time() - CALLS.get(path, {}).get("since", 0)
+            if age < 6 and found[2] == found[1]:
+                for _ in range(30):
+                    time.sleep(0.1)
+                    now = wired_headset_port()
+                    if not now or now[2] != now[1]:
+                        break
+            save_ringtone_memory()
+            if wake_wired_headset(path):
+                ringtone_in_wired(path)
     reason = blocked_reason(call=True)
     if reason:
         dbg("appel non annoncé (%s)" % reason)
@@ -2918,6 +3061,25 @@ def ringtone_to(sink, moved=None):
     return bool(moved)
 
 
+def ringtone_in_wired(path):
+    """In a wired headset the ringtone plays on the output of the voice:
+    it only has to follow the phone's volume instead of playing at full
+    scale, as it does in a Bluetooth headset."""
+    forced = WIRED_FORCED[0]
+    if not forced:
+        return
+    level = stream_volume(forced[0], call=True)
+    if level is None:
+        return
+    percent = int(round(level * 100.0 / PA_VOLUME_NORM))
+    mine = wired_sink_numbers()
+    for num, sink, vol in ringtone_inputs():
+        if sink in mine and percent < vol and \
+                _sink_input_volume(num, percent):
+            dbg("sonnerie %s baissée à %d %% dans le casque filaire" %
+                (num, percent))
+
+
 def ringtone_follow(sink, path, moved):
     """Waking the headset can make the phone restart its ringtone: the
     stream that was moved is gone and the new one plays on the loudspeaker
@@ -2935,7 +3097,7 @@ def ringtone_follow(sink, path, moved):
 
 # Whether the audio policy diverts call announcements on this phone:
 # None while unknown, then True or False.
-DIVERTED = [None]
+DIVERTED = {"bluetooth": None, "wired": None}
 LEAD_SILENCE = 0.5
 
 
@@ -2963,7 +3125,7 @@ def call_ringing(path):
         return CALLS.get(path, {}).get("state") in ("incoming", "waiting")
 
 
-def keep_on_device(player, sink, path=None):
+def keep_on_device(player, sink, path=None, kind="bluetooth"):
     """Keeps a call announcement in the headset. While the phone rings,
     Sailfish's audio policy routes media to the loudspeaker: it moves the
     announcement there and mutes it, although it was sent to the headset.
@@ -3013,8 +3175,8 @@ def keep_on_device(player, sink, path=None):
     except Exception as exc:
         dbg("surveillance de l'annonce interrompue :", exc)
     finally:
-        if seen and (fixed or DIVERTED[0] is None):
-            DIVERTED[0] = fixed
+        if seen and (fixed or DIVERTED[kind] is None):
+            DIVERTED[kind] = fixed
 
 
 def log_audio_state():
@@ -3067,7 +3229,7 @@ def duck_ringtone():
     [(stream, previous volume)] for restore_ringtone()."""
     if not CFG.get("calls", {}).get("ringtone_in_headset", True):
         return []
-    bt = bluetooth_sink_numbers()
+    bt = bluetooth_sink_numbers() | wired_sink_numbers()
     changed = []
     for num, sink, vol in ringtone_inputs():
         if sink in bt and _sink_input_volume(num, vol * RINGTONE_DUCK // 100):
