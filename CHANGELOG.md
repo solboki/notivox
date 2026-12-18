@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.2.5 (2026-12-18)
+
+- Fixed: with a wired (USB-C) headset, incoming calls were not announced and the ringtone only played on the loudspeaker. While the phone rings, Sailfish switches its output to the loudspeaker, and Notivox concluded that no headset was plugged in. It now recognises a plugged-in headset by its port, switches the output back to it for as long as the phone rings, and leaves the routing to the phone once the call is answered or over. The ringtone follows in the headset, at the headset's media volume, lowered while the voice speaks, as with a Bluetooth headset. Thanks to mafe65 for the report.
+
 ## 2.2.4 (2026-12-12)
 
 - Fixed: the ringtone got quieter from one call to the next, down to silence, on the loudspeaker too. Notivox lowers the ringtone it sends to the Bluetooth headset, and lowers it again while the voice speaks; the phone remembered these changes and started the next ringtone from there. Notivox now puts the phone's remembered ringtone volume back as it was once the call is over. Thanks to mafe65 for noticing. If your ringtone has become too quiet, move the ringtone volume slider in the phone's sound settings once: that resets it.
